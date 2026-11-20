@@ -1,42 +1,25 @@
 <#
 .SYNOPSIS
-    Yisuyun airport auto check-in.
-.DESCRIPTION
-    1. Read account/password (and optional custom server) from yisuyun-tokens.json.
-       Prompt interactively to create or fill missing keys.
-    2. Pick a reachable server: custom server from the JSON if present,
-       otherwise probe the 5 built-in mirrors. When all mirrors fail,
-       prompt the user for a new server URL and persist it to the JSON.
-    3. Log in via POST /auth/login (form-urlencoded, email/passwd).
-       SSPanel returns {"ret":2,"msg":"登录成功"} on success and
-       {"ret":0,"msg":"邮箱或者密码错误"} on credential failure.
-       On a credential failure, account and password are both removed
-       from the JSON so the next run restarts the setup flow from scratch.
-    4. Fetch /user/accounts, parse every relogin('...') block, and for each
-       account whose type is not "普通", POST /user/redirect to switch
-       sessions, then POST /user/checkin to claim the daily reward.
-    5. Switch back to the primary account and print a summary.
+    Yisuyun airport auto check-in: Multi-account discovery, session switching,
+    traffic claiming, and quota synchronization.
+    Persists credentials and server config at the top level of a shared JSON
+    store; records primary and sub-account statuses, roles, and traffic details.
 
 .NOTES
     Author: WarrenZY
     Requires PowerShell 5.1 or later
 
-    Credentials are read from yisuyun-tokens.json:
+    State is stored in yisuyun-tokens.json:
+      server   = active base URL (optional, probed if missing/unreachable)
       account  = login email
-      password = login password, plain text
-      server   = optional custom base URL, e.g. https://www.yisuyun.xyz
-    If account/password are missing, the script prompts for them and
-    saves them back to the same file. If the server rejects the password,
-    both account and password are cleared so the next run prompts for
-    them again just like a first-time setup.
-#>
+      password = login password
+      accounts = per-account check-in status, roles, and remaining quotas
 
-# Force TLS 1.2 so PowerShell 5.1 can talk to HTTPS servers.
+    Credential rejected -> clear account and password, prompt again next run.
+    Account '普通'      -> skip check-in to preserve quotas, recorded as SKIP.
+#>
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# ---------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------
 $defaultServers = @(
     "https://www.1suyun.cc",
     "https://www.yisuyun.cv",
@@ -49,66 +32,69 @@ $baseHeaders = @{
     "user-agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
 }
 
-# Known SSPanel credential-rejection messages. Matching is exact-ish so
-# unrelated failures (captcha, rate limit, maintenance) do NOT wipe creds.
-$credentialErrorPatterns = @(
-    '邮箱或者密码错误',
-    '邮箱或密码错误',
-    '用户名或密码错误',
-    '账号或密码错误',
-    '帳號或密碼錯誤',
-    'incorrect password',
-    'invalid credentials'
-)
-
-# ---------------------------------------------------------------------
-# Shared JSON store yisuyun-tokens.json
-# ---------------------------------------------------------------------
 $storeDir  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $storeFile = Join-Path -Path $storeDir -ChildPath "yisuyun-tokens.json"
 
-# ---------------------------------------------------------------------
-# Helper: Read-TokenStore / Save-TokenStore
-# ---------------------------------------------------------------------
 function Read-TokenStore {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    if (-not (Test-Path -LiteralPath $Path)) { return @{} }
+    if (-not (Test-Path -LiteralPath $Path)) { return [ordered]@{} }
 
     try {
         $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
-        if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
+        if ([string]::IsNullOrWhiteSpace($raw)) { return [ordered]@{} }
 
         $obj = $raw | ConvertFrom-Json
-        $store = @{}
+        $store = [ordered]@{}
         foreach ($p in $obj.PSObject.Properties) { $store[$p.Name] = $p.Value }
         return $store
     }
     catch {
         Write-Host "[WARN] Failed to read token store '$Path': $_"
-        return @{}
+        return [ordered]@{}
     }
 }
 
 function Save-TokenStore {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Store
+        [Parameter(Mandatory = $true)][System.Collections.Specialized.IOrderedDictionary]$Store
     )
 
-    try {
-        $Store | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Path -Encoding UTF8
+    $orderedOutput = [ordered]@{}
+    if ($Store.Contains("server") -and -not [string]::IsNullOrWhiteSpace($Store["server"])) {
+        $orderedOutput["server"] = $Store["server"]
     }
-    catch {
-        Write-Host "[WARN] Failed to write token store '$Path': $_"
+    if ($Store.Contains("account"))  { $orderedOutput["account"]  = $Store["account"] }
+    if ($Store.Contains("password")) { $orderedOutput["password"] = $Store["password"] }
+    if ($Store.Contains("accounts")) { $orderedOutput["accounts"] = $Store["accounts"] }
+
+    foreach ($k in $Store.Keys) {
+        if (-not $orderedOutput.Contains($k)) {
+            $orderedOutput[$k] = $Store[$k]
+        }
     }
+
+    $jsonContent = $orderedOutput | ConvertTo-Json -Depth 6
+
+    $maxRetries = 3
+    for ($i = 1; $i -le $maxRetries; $i++) {
+        try {
+            [System.IO.File]::WriteAllText($Path, $jsonContent, [System.Text.Encoding]::UTF8)
+            return $true
+        }
+        catch {
+            if ($i -lt $maxRetries) {
+                Start-Sleep -Milliseconds 200
+            } else {
+                Write-Host "[WARN] Failed to write token store '$Path': $($_.Exception.Message)" -ForegroundColor Yellow
+                return $false
+            }
+        }
+    }
+    return $false
 }
 
-# ---------------------------------------------------------------------
-# Helper: ConvertTo-FormBody
-#   Invoke-WebRequest does NOT url-encode hashtable bodies in PS 5.1,
-#   so we build "k=v&k2=v2" with proper escaping ourselves.
-# ---------------------------------------------------------------------
 function ConvertTo-FormBody {
     param([Parameter(Mandatory = $true)][hashtable]$Data)
 
@@ -121,13 +107,10 @@ function ConvertTo-FormBody {
     return ($pairs -join "&")
 }
 
-# ---------------------------------------------------------------------
-# Helper: Get-AccountCredentials
-# ---------------------------------------------------------------------
 function Get-AccountCredentials {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Store
+        [Parameter(Mandatory = $true)][System.Collections.Specialized.IOrderedDictionary]$Store
     )
 
     $account  = [string]$Store["account"]
@@ -141,17 +124,10 @@ function Get-AccountCredentials {
         return @{ Account = $account; Password = $password }
     }
 
-    Write-Host ""
-    Write-Host "[SETUP] '$Path' is missing: $($missing -join ', ')" -ForegroundColor Yellow
-    Write-Host "        These keys are required to log in." -ForegroundColor Yellow
-
+    Write-Host "`n[SETUP] '$Path' is missing: $($missing -join ', ')" -ForegroundColor Yellow
     if (-not ([Environment]::UserInteractive -and $Host.Name -ne "ServerRemoteHost")) {
         throw "Missing credentials in '$Path', keys: $($missing -join ', '). Add them and re-run."
     }
-
-    Write-Host ""
-    Write-Host "  Enter credentials now, they will be saved to $Path." -ForegroundColor Cyan
-    Write-Host "  Press Enter to abort." -ForegroundColor Cyan
 
     if ([string]::IsNullOrWhiteSpace($account)) {
         $account = Read-Host "  account  (login email)"
@@ -175,38 +151,29 @@ function Get-AccountCredentials {
     return @{ Account = $account; Password = $password }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Test-ServerReachable
-#   Any HTTP response (including 4xx/5xx) counts as reachable.
-# ---------------------------------------------------------------------
 function Test-ServerReachable {
     param([Parameter(Mandatory = $true)][string]$Url)
 
-    foreach ($method in @("Head", "Get")) {
-        try {
-            $null = Invoke-WebRequest -Uri $Url -Method $method -TimeoutSec 5 `
-                -UseBasicParsing -ErrorAction Stop
-            return $true
-        }
-        catch {
-            if ($_.Exception.Response) { return $true }
-        }
+    try {
+        $null = Invoke-WebRequest -Uri $Url -Method Get -TimeoutSec 5 `
+            -UseBasicParsing -ErrorAction Stop
+        return $true
+    }
+    catch {
+        if ($_.Exception.Response) { return $true }
     }
     return $false
 }
 
-# ---------------------------------------------------------------------
-# Helper: Get-ServerUrl
-#   Priority: custom server in JSON > 5 defaults > interactive input.
-# ---------------------------------------------------------------------
 function Get-ServerUrl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Store
+        [Parameter(Mandatory = $true)][System.Collections.Specialized.IOrderedDictionary]$Store
     )
 
     $custom = [string]$Store["server"]
     if (-not [string]::IsNullOrWhiteSpace($custom)) {
+        if (-not ($custom -match '^https?://')) { $custom = "https://$custom" }
         if (Test-ServerReachable -Url $custom) {
             Write-Host "[INFO] Using custom server from store: $custom"
             return $custom.TrimEnd('/')
@@ -223,18 +190,13 @@ function Get-ServerUrl {
         Write-Host "[WARN] Unreachable: $s" -ForegroundColor DarkYellow
     }
 
-    Write-Host ""
-    Write-Host "[SETUP] All default servers are unreachable." -ForegroundColor Yellow
-
     if (-not ([Environment]::UserInteractive -and $Host.Name -ne "ServerRemoteHost")) {
         throw "No reachable server and interactive input is not available."
     }
 
     while ($true) {
         $inputUrl = Read-Host "  Enter a reachable server URL (e.g. https://www.yisuyun.xyz)"
-        if ([string]::IsNullOrWhiteSpace($inputUrl)) {
-            throw "Aborted: no server URL provided."
-        }
+        if ([string]::IsNullOrWhiteSpace($inputUrl)) { throw "Aborted: no server URL provided." }
         $inputUrl = $inputUrl.Trim().TrimEnd('/')
         if ($inputUrl -notmatch '^https?://') { $inputUrl = "https://$inputUrl" }
 
@@ -244,28 +206,10 @@ function Get-ServerUrl {
             Write-Host "[SETUP] Saved server '$inputUrl' to '$Path'." -ForegroundColor Green
             return $inputUrl
         }
-        Write-Host "[WARN] '$inputUrl' is also unreachable, try again." -ForegroundColor Yellow
+        Write-Host "[WARN] '$inputUrl' is unreachable, try again." -ForegroundColor Yellow
     }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Test-CredentialErrorMessage
-# ---------------------------------------------------------------------
-function Test-CredentialErrorMessage {
-    param([Parameter(Mandatory = $true)][string]$Message)
-
-    foreach ($p in $credentialErrorPatterns) {
-        if ($Message -match [regex]::Escape($p)) { return $true }
-    }
-    return $false
-}
-
-# ---------------------------------------------------------------------
-# Helper: Invoke-YsyLogin
-#   SSPanel success : {"ret":2,"msg":"登录成功"}
-#   SSPanel failure : {"ret":0,"msg":"邮箱或者密码错误"}
-#   Some forks may use ret=1 or ret=true on success.
-# ---------------------------------------------------------------------
 function Invoke-YsyLogin {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
@@ -282,8 +226,6 @@ function Invoke-YsyLogin {
         remember_me = "week"
     }
 
-    # Headers copied from the browser HAR, minus the cookie header
-    # (the WebRequestSession injects cookies automatically).
     $headers = $baseHeaders.Clone()
     $headers["x-requested-with"] = "XMLHttpRequest"
     $headers["accept"]           = "application/json, text/javascript, */*; q=0.01"
@@ -301,45 +243,20 @@ function Invoke-YsyLogin {
         if ($_.Exception.Response) {
             $stream = $_.Exception.Response.GetResponseStream()
             $reader = New-Object System.IO.StreamReader($stream)
-            $text   = $reader.ReadToEnd()
-            throw "Login request failed: HTTP $([int]$_.Exception.Response.StatusCode), body=$text"
+            throw "Login request failed: HTTP $([int]$_.Exception.Response.StatusCode), body=$($reader.ReadToEnd())"
         }
         throw "Login request failed: $($_.Exception.Message)"
     }
 
-    try {
-        $json = $resp.Content | ConvertFrom-Json
-    }
-    catch {
-        throw "Login response is not valid JSON: $($resp.Content)"
-    }
-
-    # Explicit failure branch first, so ret=0 is never mistaken for success
-    # even if a future fork adds a non-empty msg.
-    if ($null -ne $json.ret -and ($json.ret -eq 0 -or $json.ret -eq $false)) {
-        $serverMsg = if ($json.msg) { [string]$json.msg } else { "ret=$($json.ret)" }
+    $json = $resp.Content | ConvertFrom-Json
+    if ($json.ret -eq 0) {
+        $serverMsg = if ($json.msg) { [string]$json.msg } else { "Authentication failed." }
         throw "Login failed: $serverMsg"
     }
 
-    # Success: ret 1, ret 2, ret true, or msg contains 登录成功.
-    $isSuccess = ($json.ret -eq 1) -or ($json.ret -eq 2) -or ($json.ret -eq $true) -or
-                 ([string]$json.msg -match '登录成功')
-    if (-not $isSuccess) {
-        $serverMsg = if ($json.msg) { [string]$json.msg } else { "ret=$($json.ret)" }
-        throw "Login failed: $serverMsg"
-    }
     Write-Host "[OK] Logged in as '$Account'." -ForegroundColor Green
 }
 
-# ---------------------------------------------------------------------
-# Helper: Get-YsyAccounts
-#   Parse /user/accounts into an array of { Email, Type }.
-#   Each block looks like:
-#     <div class="list-item ..." onclick="relogin('X')">
-#       ...
-#       <span class="card-tag ...">TYPE</span>
-#     </div>
-# ---------------------------------------------------------------------
 function Get-YsyAccounts {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
@@ -351,28 +268,20 @@ function Get-YsyAccounts {
 
     $resp = Invoke-WebRequest -Uri $uri -Method Get -WebSession $Session `
         -Headers $baseHeaders -UseBasicParsing -ErrorAction Stop
-    $html = $resp.Content
 
     $accounts = @()
     $blockPattern = '(?s)<div[^>]*onclick="relogin\(''([^'']+)''\)"[^>]*>(.*?)</div>'
-    foreach ($m in [regex]::Matches($html, $blockPattern)) {
+    foreach ($m in [regex]::Matches($resp.Content, $blockPattern)) {
         $email   = $m.Groups[1].Value
         $content = $m.Groups[2].Value
-
-        $tag  = [regex]::Match($content, '<span[^>]*class="card-tag[^"]*"[^>]*>([^<]+)</span>')
-        $type = if ($tag.Success) { $tag.Groups[1].Value.Trim() } else { "" }
+        $tag     = [regex]::Match($content, '<span[^>]*class="card-tag[^"]*"[^>]*>([^<]+)</span>')
+        $type    = if ($tag.Success) { $tag.Groups[1].Value.Trim() } else { "未知" }
 
         $accounts += [PSCustomObject]@{ Email = $email; Type = $type }
     }
     return $accounts
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-YsyRedirect
-#   POST /user/redirect with email; the server replies 302 /user and
-#   sets new uid/email/key/ip/expire_in cookies. Invoke-WebRequest with
-#   -WebSession follows the redirect and updates the session automatically.
-# ---------------------------------------------------------------------
 function Invoke-YsyRedirect {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
@@ -388,21 +297,30 @@ function Invoke-YsyRedirect {
     $headers["referer"] = "$BaseUri/user/accounts"
 
     Write-Host "[REQUEST] POST $uri (email=$Email)"
-    $null = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session `
+    $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session `
         -Headers $headers -Body $body `
         -ContentType "application/x-www-form-urlencoded; charset=UTF-8" `
         -UseBasicParsing -MaximumRedirection 10 -ErrorAction Stop
+
+    return $resp.Content
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-YsyCheckin
-#   Response shape: { "ret": true, "msg": "...", "trafficInfo": {...} }
-#   So success is "ret is truthy", same as the browser-side `if (data.ret)`.
-# ---------------------------------------------------------------------
+function Get-UserDashboardTraffic {
+    param([string]$Html)
+
+    if ([string]::IsNullOrWhiteSpace($Html)) { return "" }
+    $m = [regex]::Match($Html, 'id="remain"[^>]*>([^<]+)</code>')
+    if ($m.Success) {
+        return $m.Groups[1].Value.Trim()
+    }
+    return ""
+}
+
 function Invoke-YsyCheckin {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
-        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session
+        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session,
+        [string]$FallbackTraffic = ""
     )
 
     $uri = "$BaseUri/user/checkin"
@@ -421,85 +339,98 @@ function Invoke-YsyCheckin {
             -UseBasicParsing -ErrorAction Stop
     }
     catch {
+        $errMsg = $_.Exception.Message
         if ($_.Exception.Response) {
             $stream = $_.Exception.Response.GetResponseStream()
             $reader = New-Object System.IO.StreamReader($stream)
-            $text   = $reader.ReadToEnd()
-            return [PSCustomObject]@{
-                Status  = "error"
-                Message = "HTTP $([int]$_.Exception.Response.StatusCode): $text"
-            }
+            $errMsg = "HTTP $([int]$_.Exception.Response.StatusCode): $($reader.ReadToEnd())"
         }
-        return [PSCustomObject]@{ Status = "error"; Message = $_.Exception.Message }
+        return [PSCustomObject]@{
+            Status    = "error"
+            Message   = $errMsg
+            Gained    = ""
+            Remaining = $FallbackTraffic
+        }
     }
 
     $json = $resp.Content | ConvertFrom-Json
-    $msg  = if ($json.msg) { $json.msg } elseif ($json.message) { $json.message } else { "Check-in complete." }
+    $msg  = if ($json.msg) { [string]$json.msg } else { "" }
 
-    # Match the frontend: `if (data.ret) { success } else { failure }`
-    if ([bool]$json.ret) {
-        return [PSCustomObject]@{ Status = "success"; Message = $msg }
+    $remaining = if ($json.trafficInfo -and $json.trafficInfo.unUsedTraffic) {
+        [string]$json.trafficInfo.unUsedTraffic
+    } else {
+        $FallbackTraffic
     }
-    if ($msg -match "已.*签到|签到.*过") {
-        return [PSCustomObject]@{ Status = "already"; Message = "Already signed in today." }
+
+    $gained = ""
+    if ($msg -match '(?i)获得[了]?\s*([0-9.]+\s*(?:KB|MB|GB|TB))') {
+        $gained = $matches[1]
     }
-    return [PSCustomObject]@{ Status = "error"; Message = $msg }
+
+    if ($json.ret -eq 1) {
+        return [PSCustomObject]@{
+            Status    = "success"
+            Message   = $msg
+            Gained    = $gained
+            Remaining = $remaining
+        }
+    }
+
+    if ($msg -match "签到.*过") {
+        return [PSCustomObject]@{
+            Status    = "already"
+            Message   = "Already signed in today."
+            Gained    = ""
+            Remaining = $remaining
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status    = "error"
+        Message   = $msg
+        Gained    = ""
+        Remaining = $remaining
+    }
 }
 
-# =====================================================================
-# Main Execution Pipeline
-# =====================================================================
-
-# 1. Load credentials from the shared JSON store, prompting if needed.
+# 1. Credentials
 $store = Read-TokenStore -Path $storeFile
 try {
     $creds = Get-AccountCredentials -Path $storeFile -Store $store
 }
 catch {
-    Write-Host ""
     Write-Host "[FATAL] $($_.Exception.Message)" -ForegroundColor Red
-    Write-Host ""
-    Write-Host "  To create '$storeFile' manually, run this once in PowerShell:" -ForegroundColor Cyan
-    Write-Host "  -------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  @{ 'account' = 'your-email'; 'password' = 'your-password' } |" -ForegroundColor DarkGray
-    Write-Host "      ConvertTo-Json | Set-Content -LiteralPath '$storeFile' -Encoding UTF8" -ForegroundColor DarkGray
-    Write-Host "  -------------------------------------------------------------" -ForegroundColor DarkGray
     exit 1
 }
 
-# 2. Resolve a reachable server.
+# 2. Server
 try {
     $server = Get-ServerUrl -Path $storeFile -Store $store
 }
 catch {
-    Write-Host ""
     Write-Host "[FATAL] $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
 
-# 3. Log in. On credential rejection, account and password are both
-#    cleared so the next run restarts the setup flow from scratch,
-#    identical to a first-time initialisation.
+# 3. Login
 $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 try {
     Invoke-YsyLogin -BaseUri $server -Account $creds.Account -Password $creds.Password -Session $session
 }
 catch {
     $errMsg = $_.Exception.Message
-    Write-Host ""
     Write-Host "[FATAL] $errMsg" -ForegroundColor Red
 
-    if (Test-CredentialErrorMessage -Message $errMsg) {
+    if ($errMsg -match '邮箱或?者?密码错误') {
         $store.Remove('account')
         $store.Remove('password')
         Save-TokenStore -Path $storeFile -Store $store
-        Write-Host "[INFO] Credentials rejected. Cleared 'account' and 'password' in '$storeFile'." -ForegroundColor Yellow
-        Write-Host "       Re-run to enter the account and password again, same as first-time setup." -ForegroundColor Yellow
+        Write-Host "[INFO] Credentials rejected. Cleared from '$storeFile'." -ForegroundColor Yellow
     }
     exit 1
 }
 
-# 4. Fetch the account list.
+# 4. Account Discovery
 try {
     $accounts = @(Get-YsyAccounts -BaseUri $server -Session $session)
 }
@@ -513,53 +444,100 @@ if ($accounts.Count -eq 0) {
     exit 1
 }
 
-Write-Host ""
-Write-Host "[INFO] Discovered $($accounts.Count) account(s):"
+Write-Host "`n[INFO] Discovered $($accounts.Count) account(s):"
 foreach ($a in $accounts) {
-    Write-Host ("  - {0,-32} [{1}]" -f $a.Email, $a.Type)
+    $roleTag = if ($a.Email -eq $creds.Account) { "主账户" } else { "子账户" }
+    Write-Host ("  - {0,-28} [{1}] [{2}]" -f $a.Email, $roleTag, $a.Type)
 }
 Write-Host ""
 
-# 5. Check in on every account whose type is not "普通".
+$accountsRecord = [ordered]@{}
+
+# 5. Check-in Processing
 $results = @()
 foreach ($a in $accounts) {
+    $isPrimary = ($a.Email -eq $creds.Account)
+    $roleName  = if ($isPrimary) { "primary" } else { "sub" }
+
     if ($a.Type -eq "普通") {
-        Write-Host "[INFO] Skip '$($a.Email)' (type=普通)"
+        Write-Host "[INFO] Skip '$($a.Email)' (role=$roleName, type=普通)"
         $results += [PSCustomObject]@{
-            Email   = $a.Email
-            Type    = $a.Type
-            Status  = "skipped"
-            Message = "Type is 普通, skipped."
+            Email     = $a.Email
+            Type      = $a.Type
+            Role      = $roleName
+            Status    = "skipped"
+            Message   = "普通套餐不执行签到"
+            Gained    = ""
+            Remaining = ""
+        }
+        $accountsRecord[$a.Email] = [ordered]@{
+            "role"              = $roleName
+            "type"              = $a.Type
+            "status"            = "skipped"
+            "message"           = "普通套餐不执行签到"
+            "gained_traffic"    = ""
+            "remaining_traffic" = ""
+            "last_check_in"     = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
         continue
     }
 
     try {
-        Write-Host "[INFO] Switching to '$($a.Email)' (type=$($a.Type))..."
-        Invoke-YsyRedirect -BaseUri $server -Email $a.Email -Session $session
+        Write-Host "[INFO] Switching to '$($a.Email)' (role=$roleName, type=$($a.Type))..."
+        $userHtml = Invoke-YsyRedirect -BaseUri $server -Email $a.Email -Session $session
         Start-Sleep -Milliseconds (Get-Random -Minimum 200 -Maximum 500)
 
-        $r = Invoke-YsyCheckin -BaseUri $server -Session $session
+        $dashboardRemain = Get-UserDashboardTraffic -Html $userHtml
+        $r = Invoke-YsyCheckin -BaseUri $server -Session $session -FallbackTraffic $dashboardRemain
+
         $results += [PSCustomObject]@{
-            Email   = $a.Email
-            Type    = $a.Type
-            Status  = $r.Status
-            Message = $r.Message
+            Email     = $a.Email
+            Type      = $a.Type
+            Role      = $roleName
+            Status    = $r.Status
+            Message   = $r.Message
+            Gained    = $r.Gained
+            Remaining = $r.Remaining
         }
+
+        $accountsRecord[$a.Email] = [ordered]@{
+            "role"              = $roleName
+            "type"              = $a.Type
+            "status"            = $r.Status
+            "message"           = $r.Message
+            "gained_traffic"    = $r.Gained
+            "remaining_traffic" = $r.Remaining
+            "last_check_in"     = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        }
+
         if ($r.Status -eq "success") {
-            Write-Host "[OK] '$($a.Email)': $($r.Message)" -ForegroundColor Green
+            $extra = if ($r.Remaining) { " (Gained: $($r.Gained), Remaining: $($r.Remaining))" } else { "" }
+            Write-Host "[OK] '$($a.Email)': $($r.Message)$extra" -ForegroundColor Green
         } elseif ($r.Status -eq "already") {
-            Write-Host "[INFO] '$($a.Email)': $($r.Message)" -ForegroundColor Cyan
+            $extra = if ($r.Remaining) { " (Remaining: $($r.Remaining))" } else { "" }
+            Write-Host "[INFO] '$($a.Email)': $($r.Message)$extra" -ForegroundColor Cyan
         } else {
             Write-Host "[ERROR] '$($a.Email)': $($r.Message)" -ForegroundColor Red
         }
     }
     catch {
         $results += [PSCustomObject]@{
-            Email   = $a.Email
-            Type    = $a.Type
-            Status  = "error"
-            Message = $_.Exception.Message
+            Email     = $a.Email
+            Type      = $a.Type
+            Role      = $roleName
+            Status    = "error"
+            Message   = $_.Exception.Message
+            Gained    = ""
+            Remaining = ""
+        }
+        $accountsRecord[$a.Email] = [ordered]@{
+            "role"              = $roleName
+            "type"              = $a.Type
+            "status"            = "error"
+            "message"           = $_.Exception.Message
+            "gained_traffic"    = ""
+            "remaining_traffic" = ""
+            "last_check_in"     = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
         Write-Host "[ERROR] '$($a.Email)': $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -567,10 +545,19 @@ foreach ($a in $accounts) {
     Start-Sleep -Milliseconds (Get-Random -Minimum 400 -Maximum 900)
 }
 
-# 6. Switch back to the primary account so the session stays consistent.
+# 6. Save Store
+$store["accounts"] = $accountsRecord
+$store["accounts"] = $accountsRecord
+if (Save-TokenStore -Path $storeFile -Store $store) {
+    Write-Host "[OK] Successfully updated account statuses to '$storeFile'." -ForegroundColor Green
+} else {
+    Write-Host "[WARN] Account statuses were not saved due to file lock on '$storeFile'." -ForegroundColor Yellow
+}
+
+# 7. Switch Back
 if ($creds.Account) {
     try {
-        Invoke-YsyRedirect -BaseUri $server -Email $creds.Account -Session $session
+        $null = Invoke-YsyRedirect -BaseUri $server -Email $creds.Account -Session $session
         Write-Host "[INFO] Switched back to primary account '$($creds.Account)'."
     }
     catch {
@@ -578,21 +565,52 @@ if ($creds.Account) {
     }
 }
 
-# 7. Summary.
-Write-Host ""
-Write-Host "========================================"
+# 8. Summary
+$checkedCount = ($results | Where-Object { $_.Status -ne "skipped" }).Count
+$skippedCount = ($results | Where-Object { $_.Status -eq "skipped" }).Count
+
+Write-Host "`n========================================"
 Write-Host "[SUMMARY] Yisuyun check-in results:"
+Write-Host "  - Server      : $server"
+Write-Host "  - Total found : $($accounts.Count) account(s)"
+Write-Host "  - Processed   : $checkedCount checked, $skippedCount skipped"
+
+Write-Host "`n[ACCOUNTS]"
 foreach ($r in $results) {
-    $statusText = switch ($r.Status) {
-        "success" { "OK    " }
-        "already" { "DONE  " }
-        "skipped" { "SKIP  " }
-        default   { "FAIL  " }
+    $roleTitle = if ($r.Role -eq "primary") { "主账户" } else { "子账户" }
+    Write-Host "  [$roleTitle] $($r.Email)"
+    Write-Host "    - Type    : $($r.Type)"
+
+    $statusLabel = switch ($r.Status) {
+        "success" { "OK (签到成功)" }
+        "already" { "DONE (今日已签)" }
+        "skipped" { "SKIP (已跳过)" }
+        default   { "FAIL (失败)" }
     }
-    Write-Host ("  {0} {1,-32} [{2}] {3}" -f $statusText, $r.Email, $r.Type, $r.Message)
+    Write-Host "    - Status  : $statusLabel"
+
+    if ($r.Status -eq "success") {
+        if ($r.Gained -and $r.Remaining) {
+            Write-Host "    - Traffic : +$($r.Gained) (剩余 $($r.Remaining))"
+        } elseif ($r.Remaining) {
+            Write-Host "    - Traffic : 剩余 $($r.Remaining)"
+        }
+    } elseif ($r.Status -eq "already") {
+        if ($r.Remaining) {
+            Write-Host "    - Traffic : 剩余 $($r.Remaining)"
+        }
+    }
+
+    if ($r.Status -eq "skipped") {
+        Write-Host "    - Detail  : $($r.Message)"
+    } elseif ($r.Status -eq "error") {
+        Write-Host "    - Error   : $($r.Message)"
+    }
+    Write-Host ""
 }
+
 Write-Host "========================================"
-Write-Host "[DONE] Script finished."
+Write-Host "[DONE] Script finished successfully."
 
 if (($results | Where-Object { $_.Status -eq "error" }).Count -gt 0) {
     exit 1
