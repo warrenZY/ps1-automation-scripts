@@ -35,6 +35,62 @@ $baseHeaders = @{
 $storeDir  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $storeFile = Join-Path -Path $storeDir -ChildPath "yisuyun-tokens.json"
 
+function Get-UriPath {
+    param([string]$Url)
+    try { return ([System.Uri]$Url).AbsolutePath } catch { return $Url }
+}
+
+# 统一响应日志：JSON 单独一行原样打印，HTML 只打状态行不显示内容
+# API Code 自动从 JSON 的 ret 字段提取（无 JSON 或无 ret 时不显示）
+function Show-ApiResponse {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][int]$StatusCode,
+        [string]$Content = "",
+        [string]$ExtraInfo = ""
+    )
+    $path = Get-UriPath -Url $Url
+
+    $apiCode = $null
+    if (-not [string]::IsNullOrWhiteSpace($Content)) {
+        $trimmed = $Content.TrimStart()
+        if ($trimmed.StartsWith("{")) {
+            try {
+                $obj = $Content | ConvertFrom-Json
+                if ($null -ne $obj.ret) { $apiCode = $obj.ret }
+            } catch { }
+        }
+    }
+
+    $parts = @("HTTP $StatusCode")
+    if ($null -ne $apiCode) { $parts += "API Code: $apiCode" }
+    if ($ExtraInfo)         { $parts += $ExtraInfo }
+    $suffix = $parts -join " | "
+
+    Write-Host "[RESPONSE] $path -> $suffix"
+
+    if ([string]::IsNullOrWhiteSpace($Content)) { return }
+    $trimmed = $Content.TrimStart()
+    if ($trimmed.StartsWith("{") -or $trimmed.StartsWith("[")) {
+        Write-Host $Content.TrimEnd()
+    }
+    # HTML / 其他非 JSON 内容一律不打印
+}
+
+function Get-ErrorResponseBody {
+    param($Exception)
+    try {
+        if ($Exception.Response) {
+            $stream = $Exception.Response.GetResponseStream()
+            if ($stream) {
+                $reader = New-Object System.IO.StreamReader($stream)
+                return $reader.ReadToEnd()
+            }
+        }
+    } catch { }
+    return ""
+}
+
 function Read-TokenStore {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -232,7 +288,7 @@ function Invoke-YsyLogin {
     $headers["origin"]           = $BaseUri
     $headers["referer"]          = "$BaseUri/auth/login"
 
-    Write-Host "[REQUEST] POST $uri (email=$Account)"
+    Write-Host "[REQUEST] POST $uri"
     try {
         $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session `
             -Headers $headers -Body $body `
@@ -241,12 +297,15 @@ function Invoke-YsyLogin {
     }
     catch {
         if ($_.Exception.Response) {
-            $stream = $_.Exception.Response.GetResponseStream()
-            $reader = New-Object System.IO.StreamReader($stream)
-            throw "Login request failed: HTTP $([int]$_.Exception.Response.StatusCode), body=$($reader.ReadToEnd())"
+            $errBody = Get-ErrorResponseBody -Exception $_.Exception
+            Show-ApiResponse -Url $uri -StatusCode ([int]$_.Exception.Response.StatusCode) -Content $errBody
+            throw "Login request failed: HTTP $([int]$_.Exception.Response.StatusCode), body=$errBody"
         }
+        Write-Host "[WARN] $(Get-UriPath -Url $uri) -> $($_.Exception.Message)" -ForegroundColor Yellow
         throw "Login request failed: $($_.Exception.Message)"
     }
+
+    Show-ApiResponse -Url $uri -StatusCode ([int]$resp.StatusCode) -Content $resp.Content
 
     $json = $resp.Content | ConvertFrom-Json
     if ($json.ret -eq 0) {
@@ -266,8 +325,19 @@ function Get-YsyAccounts {
     $uri = "$BaseUri/user/accounts"
     Write-Host "[REQUEST] GET $uri"
 
-    $resp = Invoke-WebRequest -Uri $uri -Method Get -WebSession $Session `
-        -Headers $baseHeaders -UseBasicParsing -ErrorAction Stop
+    try {
+        $resp = Invoke-WebRequest -Uri $uri -Method Get -WebSession $Session `
+            -Headers $baseHeaders -UseBasicParsing -ErrorAction Stop
+    }
+    catch {
+        if ($_.Exception.Response) {
+            $errBody = Get-ErrorResponseBody -Exception $_.Exception
+            Show-ApiResponse -Url $uri -StatusCode ([int]$_.Exception.Response.StatusCode) -Content $errBody
+        }
+        throw
+    }
+
+    Show-ApiResponse -Url $uri -StatusCode ([int]$resp.StatusCode) -Content $resp.Content
 
     $accounts = @()
     $blockPattern = '(?s)<div[^>]*onclick="relogin\(''([^'']+)''\)"[^>]*>(.*?)</div>'
@@ -296,11 +366,22 @@ function Invoke-YsyRedirect {
     $headers["origin"]  = $BaseUri
     $headers["referer"] = "$BaseUri/user/accounts"
 
-    Write-Host "[REQUEST] POST $uri (email=$Email)"
-    $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session `
-        -Headers $headers -Body $body `
-        -ContentType "application/x-www-form-urlencoded; charset=UTF-8" `
-        -UseBasicParsing -MaximumRedirection 10 -ErrorAction Stop
+    Write-Host "[REQUEST] POST $uri"
+    try {
+        $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session `
+            -Headers $headers -Body $body `
+            -ContentType "application/x-www-form-urlencoded; charset=UTF-8" `
+            -UseBasicParsing -MaximumRedirection 10 -ErrorAction Stop
+    }
+    catch {
+        if ($_.Exception.Response) {
+            $errBody = Get-ErrorResponseBody -Exception $_.Exception
+            Show-ApiResponse -Url $uri -StatusCode ([int]$_.Exception.Response.StatusCode) -Content $errBody
+        }
+        throw
+    }
+
+    Show-ApiResponse -Url $uri -StatusCode ([int]$resp.StatusCode) -Content $resp.Content
 
     return $resp.Content
 }
@@ -316,6 +397,30 @@ function Get-UserDashboardTraffic {
     return ""
 }
 
+function Get-StoreAccountEntry {
+    param($Accounts, [string]$Email)
+    if (-not $Accounts) { return $null }
+    if ($Accounts -is [System.Collections.IDictionary]) {
+        if ($Accounts.Contains($Email)) { return $Accounts[$Email] }
+        return $null
+    }
+    $prop = $Accounts.PSObject.Properties[$Email]
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
+function Get-EntryField {
+    param($Entry, [string]$Name)
+    if (-not $Entry) { return "" }
+    if ($Entry -is [System.Collections.IDictionary]) {
+        if ($Entry.Contains($Name)) { return [string]$Entry[$Name] }
+        return ""
+    }
+    $p = $Entry.PSObject.Properties[$Name]
+    if ($p) { return [string]$p.Value }
+    return ""
+}
+
 function Invoke-YsyCheckin {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
@@ -324,7 +429,6 @@ function Invoke-YsyCheckin {
     )
 
     $uri = "$BaseUri/user/checkin"
-    Write-Host "[REQUEST] POST $uri"
 
     $headers = $baseHeaders.Clone()
     $headers["x-requested-with"] = "XMLHttpRequest"
@@ -332,6 +436,7 @@ function Invoke-YsyCheckin {
     $headers["origin"]           = $BaseUri
     $headers["referer"]          = "$BaseUri/user"
 
+    Write-Host "[REQUEST] POST $uri"
     try {
         $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session `
             -Headers $headers -Body "" `
@@ -341,9 +446,11 @@ function Invoke-YsyCheckin {
     catch {
         $errMsg = $_.Exception.Message
         if ($_.Exception.Response) {
-            $stream = $_.Exception.Response.GetResponseStream()
-            $reader = New-Object System.IO.StreamReader($stream)
-            $errMsg = "HTTP $([int]$_.Exception.Response.StatusCode): $($reader.ReadToEnd())"
+            $errBody = Get-ErrorResponseBody -Exception $_.Exception
+            Show-ApiResponse -Url $uri -StatusCode ([int]$_.Exception.Response.StatusCode) -Content $errBody
+            $errMsg = "HTTP $([int]$_.Exception.Response.StatusCode): $errBody"
+        } else {
+            Write-Host "[WARN] $(Get-UriPath -Url $uri) -> $errMsg" -ForegroundColor Yellow
         }
         return [PSCustomObject]@{
             Status    = "error"
@@ -352,6 +459,8 @@ function Invoke-YsyCheckin {
             Remaining = $FallbackTraffic
         }
     }
+
+    Show-ApiResponse -Url $uri -StatusCode ([int]$resp.StatusCode) -Content $resp.Content
 
     $json = $resp.Content | ConvertFrom-Json
     $msg  = if ($json.msg) { [string]$json.msg } else { "" }
@@ -367,7 +476,16 @@ function Invoke-YsyCheckin {
         $gained = $matches[1]
     }
 
+    $todayGained = ""
+    if ($json.trafficInfo) {
+        foreach ($k in @("todayGained", "todayUsedTraffic", "gainedTraffic", "todayTraffic")) {
+            $v = $json.trafficInfo.$k
+            if ($v) { $todayGained = [string]$v; break }
+        }
+    }
+
     if ($json.ret -eq 1) {
+        if ([string]::IsNullOrWhiteSpace($gained)) { $gained = $todayGained }
         return [PSCustomObject]@{
             Status    = "success"
             Message   = $msg
@@ -380,7 +498,7 @@ function Invoke-YsyCheckin {
         return [PSCustomObject]@{
             Status    = "already"
             Message   = "Already signed in today."
-            Gained    = ""
+            Gained    = $todayGained
             Remaining = $remaining
         }
     }
@@ -452,12 +570,23 @@ foreach ($a in $accounts) {
 Write-Host ""
 
 $accountsRecord = [ordered]@{}
+$prevAccounts   = $store["accounts"]
+$today          = (Get-Date).ToString("yyyy-MM-dd")
 
 # 5. Check-in Processing
 $results = @()
 foreach ($a in $accounts) {
     $isPrimary = ($a.Email -eq $creds.Account)
     $roleName  = if ($isPrimary) { "primary" } else { "sub" }
+
+    $prevGained = ""
+    $prevEntry  = Get-StoreAccountEntry -Accounts $prevAccounts -Email $a.Email
+    if ($prevEntry) {
+        $prevDate = Get-EntryField -Entry $prevEntry -Name "last_check_in"
+        if ($prevDate -like "$today*") {
+            $prevGained = Get-EntryField -Entry $prevEntry -Name "gained_traffic"
+        }
+    }
 
     if ($a.Type -eq "普通") {
         Write-Host "[INFO] Skip '$($a.Email)' (role=$roleName, type=普通)"
@@ -490,13 +619,15 @@ foreach ($a in $accounts) {
         $dashboardRemain = Get-UserDashboardTraffic -Html $userHtml
         $r = Invoke-YsyCheckin -BaseUri $server -Session $session -FallbackTraffic $dashboardRemain
 
+        $finalGained = if ([string]::IsNullOrWhiteSpace($r.Gained)) { $prevGained } else { $r.Gained }
+
         $results += [PSCustomObject]@{
             Email     = $a.Email
             Type      = $a.Type
             Role      = $roleName
             Status    = $r.Status
             Message   = $r.Message
-            Gained    = $r.Gained
+            Gained    = $finalGained
             Remaining = $r.Remaining
         }
 
@@ -505,16 +636,20 @@ foreach ($a in $accounts) {
             "type"              = $a.Type
             "status"            = $r.Status
             "message"           = $r.Message
-            "gained_traffic"    = $r.Gained
+            "gained_traffic"    = $finalGained
             "remaining_traffic" = $r.Remaining
             "last_check_in"     = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
 
         if ($r.Status -eq "success") {
-            $extra = if ($r.Remaining) { " (Gained: $($r.Gained), Remaining: $($r.Remaining))" } else { "" }
+            $extra = if ($r.Remaining) { " (Gained: $finalGained, Remaining: $($r.Remaining))" } else { "" }
             Write-Host "[OK] '$($a.Email)': $($r.Message)$extra" -ForegroundColor Green
         } elseif ($r.Status -eq "already") {
-            $extra = if ($r.Remaining) { " (Remaining: $($r.Remaining))" } else { "" }
+            $extra = if ($finalGained -and $r.Remaining) {
+                " (TodayGained: $finalGained, Remaining: $($r.Remaining))"
+            } elseif ($r.Remaining) {
+                " (Remaining: $($r.Remaining))"
+            } else { "" }
             Write-Host "[INFO] '$($a.Email)': $($r.Message)$extra" -ForegroundColor Cyan
         } else {
             Write-Host "[ERROR] '$($a.Email)': $($r.Message)" -ForegroundColor Red
@@ -527,7 +662,7 @@ foreach ($a in $accounts) {
             Role      = $roleName
             Status    = "error"
             Message   = $_.Exception.Message
-            Gained    = ""
+            Gained    = $prevGained
             Remaining = ""
         }
         $accountsRecord[$a.Email] = [ordered]@{
@@ -535,7 +670,7 @@ foreach ($a in $accounts) {
             "type"              = $a.Type
             "status"            = "error"
             "message"           = $_.Exception.Message
-            "gained_traffic"    = ""
+            "gained_traffic"    = $prevGained
             "remaining_traffic" = ""
             "last_check_in"     = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
@@ -546,7 +681,6 @@ foreach ($a in $accounts) {
 }
 
 # 6. Save Store
-$store["accounts"] = $accountsRecord
 $store["accounts"] = $accountsRecord
 if (Save-TokenStore -Path $storeFile -Store $store) {
     Write-Host "[OK] Successfully updated account statuses to '$storeFile'." -ForegroundColor Green
@@ -596,7 +730,9 @@ foreach ($r in $results) {
             Write-Host "    - Traffic : 剩余 $($r.Remaining)"
         }
     } elseif ($r.Status -eq "already") {
-        if ($r.Remaining) {
+        if ($r.Gained -and $r.Remaining) {
+            Write-Host "    - Traffic : 今日获得 $($r.Gained) (剩余 $($r.Remaining))"
+        } elseif ($r.Remaining) {
             Write-Host "    - Traffic : 剩余 $($r.Remaining)"
         }
     }
