@@ -1,750 +1,570 @@
-﻿<#
+﻿#Requires -Version 5.1
+<#
 .SYNOPSIS
-    BBS community automation: Login, sign-in, daily tasks browse / like / share,
-    and welfare exchange based on a configurable wishlist.
-    Persists account/password (shared with other scripts) at the top level of
-    a shared JSON store; only the BBS token lives in the bbs_community slot.
-    Commander profile and today's score summary are fetched fresh every run.
-
+    GF2 BBS community automation: login, sign-in, daily tasks, and exchange.
 .NOTES
-    Author: WarrenZY
-    Requires PowerShell 5.1 or later
-
-    State is stored in gf2-tokens.json:
-      gf2-account  = login phone number   (shared with other scripts)
-      gf2-password = login password       (shared with other scripts)
-      bbs_community.token    = cached BBS JWT
-      bbs_community.saved_at = token issue timestamp
-
-    Token rejected (401/403) -> clear bbs_community.token/saved_at only,
-                                re-login with the stored credentials.
-    Login rejected            -> clear gf2-account / gf2-password / bbs_community,
-                                prompt again next run.
+    Store layout (gf2-tokens.json):
+      gf2-account               = login phone
+      gf2-password              = dpapi:...
+      bbs_community.token       = dpapi:...
+      bbs_community.saved_at    = ISO-8601 timestamp
+      bbs_community.daily_cache = today's sign-in reward (exp, item, score)
 #>
 
-# ---------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------
-# BBS community endpoints
-$bbsBaseUri = "https://gf2-bbs-api.exiliumgf.com"
-$bbsOrigin  = "https://gf2-bbs.exiliumgf.com"
-$bbsReferer = "https://gf2-bbs.exiliumgf.com/"
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$commonCandidates = @(
+    (Join-Path $scriptDir 'shared\Common.ps1'),
+    (Join-Path $scriptDir 'Common.ps1'),
+    (Join-Path (Split-Path $scriptDir -Parent) 'shared\Common.ps1')
+)
+$commonPath = $commonCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $commonPath) {
+    Write-Host '[FATAL] Missing Common.ps1 in shared\ or script directory.' -ForegroundColor Red
+    exit 1
+}
+. $commonPath
 
-# AES key/IV used by the frontend, Key equals IV, CBC/PKCS7
-$aesKey = "a86a86^oH`$04r6A1"
+# ---------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------
+$bbsBaseUri = 'https://gf2-bbs-api.exiliumgf.com'
+$bbsOrigin  = 'https://gf2-bbs.exiliumgf.com'
+$bbsReferer = 'https://gf2-bbs.exiliumgf.com/'
+$aesKey     = "a86a86^oH`$04r6A1"
 
-# ---------------------------------------------------------------------
-# Exchange Wishlist
-# Map item name to max exchanges per run, integer value.
-#   0        = skip this item
-#   1, 2, …  = exchange up to N times, capped by server remaining quota
-# ---------------------------------------------------------------------
+# Wishlist: item_name -> max exchanges per run (capped by server quota)
 $exchangeConfig = @{
-    "情报拼图"   = 2
-    "萨狄斯金"   = 1
-    "战场报告"   = 1
-    "解析图纸"   = 1
-    "基原信息核" = 1
+    '情报拼图'   = 2
+    '萨狄斯金'   = 1
+    '战场报告'   = 1
+    '解析图纸'   = 1
+    '基原信息核' = 1
 }
 
-# API Business Error Code Mapping, shared across BBS endpoints
 $codeInfo = @{
-    "403"    = "Login state has expired, please log in again"
-    "10002"  = "No remaining draw attempts"
-    "10003"  = "Activity has ended"
-    "10005"  = "Physical reward address cannot be modified again"
-    "100000" = "Task does not exist"
-    "100001" = "Task is not completed yet, cannot claim reward"
-    "100002" = "Task reward already claimed"
-    "100003" = "Failed to load match"
+    '403'    = 'Login state expired'
+    '10002'  = 'No remaining draw attempts'
+    '10003'  = 'Activity has ended'
+    '10005'  = 'Address locked'
+    '100000' = 'Task does not exist'
+    '100001' = 'Task incomplete'
+    '100002' = 'Task reward already claimed'
+    '100003' = 'Failed to load match'
 }
 
-# Marker used to signal "token invalid / login expired" so callers can
-# distinguish auth failures from transient network errors.
 $script:AuthErrorCodes = @(401, 403)
-
-# ---------------------------------------------------------------------
-# Base Request Headers
-# ---------------------------------------------------------------------
 $baseHeaders = @{
-    "user-agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+    'user-agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36'
 }
 
-# ---------------------------------------------------------------------
-# Session state, memory-only, refetched every run
-# ---------------------------------------------------------------------
-$script:commanderInfo = $null
-$script:todayScore    = $null
+$tokenStoreFile = Join-Path -Path $scriptDir -ChildPath 'gf2-tokens.json'
+$bbsSlotName    = 'bbs_community'
+
+# Runtime state for summary
+$script:commanderInfo        = $null
+$script:todayScore           = $null
+$script:signInSummary        = 'pending'
+$script:browseProgress       = 'N/A'
+$script:likeProgress         = 'N/A'
+$script:shareSummary         = 'N/A'
+$script:exchangeListSnapshot = @()
+$script:exchangeThisRun      = @()
 
 # ---------------------------------------------------------------------
-# Shared JSON store gf2-tokens.json
-#   gf2-account / gf2-password : login credentials, shared with other scripts
-#   bbs_community              : { token, saved_at }
-# ---------------------------------------------------------------------
-$tokenStoreDir  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-$tokenStoreFile = Join-Path -Path $tokenStoreDir -ChildPath "gf2-tokens.json"
-
-# ---------------------------------------------------------------------
-# Helper: ConvertTo-HashtableDeep
-#   ConvertFrom-Json returns PSCustomObject for nested objects; convert
-#   recursively so $obj["key"] indexing works at every level.
-# ---------------------------------------------------------------------
-function ConvertTo-HashtableDeep {
-    param($Object)
-
-    if ($null -eq $Object) { return $null }
-    if ($Object -is [hashtable]) { return $Object }
-    if ($Object -is [System.Management.Automation.PSCustomObject]) {
-        $ht = @{}
-        foreach ($p in $Object.PSObject.Properties) {
-            $ht[$p.Name] = ConvertTo-HashtableDeep $p.Value
-        }
-        return $ht
-    }
-    return $Object
-}
-
-# ---------------------------------------------------------------------
-# Helper: Read-TokenStore / Save-TokenStore
-#   Save writes to a temp file and moves it into place, so a partial
-#   write never leaves a broken JSON behind. Failures raise.
-# ---------------------------------------------------------------------
-function Read-TokenStore {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    if (-not (Test-Path -LiteralPath $Path)) { return @{} }
-
-    try {
-        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
-        if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
-        return ConvertTo-HashtableDeep ($raw | ConvertFrom-Json)
-    }
-    catch {
-        Write-Host "[WARN] Failed to read token store '$Path': $_"
-        return @{}
-    }
-}
-
-function Save-TokenStore {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Store
-    )
-
-    $json = $Store | ConvertTo-Json -Depth 8
-    $tmp  = "$Path.tmp"
-    $maxAttempts = 5
-    for ($i = 1; $i -le $maxAttempts; $i++) {
-        try {
-            Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8 -ErrorAction Stop
-            Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
-            return
-        }
-        catch {
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            if ($i -lt $maxAttempts) {
-                Start-Sleep -Milliseconds (200 * $i)
-                continue
-            }
-            throw "Failed to write token store '$Path' after $maxAttempts attempts: $($_.Exception.Message)"
-        }
-    }
-}
-
-# ---------------------------------------------------------------------
-# Helper: Get-BbsCredentials
-#   Reads gf2-account / gf2-password from the shared JSON store. Prompts
-#   and saves back when missing, then reads again to verify persistence.
+# Credentials, Token & Sign-in Cache
 # ---------------------------------------------------------------------
 function Get-BbsCredentials {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $store = Read-TokenStore -Path $Path
+    $store     = Read-JsonStore -Path $Path
+    $account   = [string]$store['gf2-account']
+    $needsSave = $false
 
-    $account  = [string]$store["gf2-account"]
-    $password = [string]$store["gf2-password"]
+    $unprot   = Unprotect-LocalSecret -StoredValue ([string]$store['gf2-password']) -SecretLabel 'gf2-password'
+    $password = if (-not $unprot.Corrupted) { $unprot.Value } else { '' }
+    if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) { $needsSave = $true }
 
     $missing = @()
-    if ([string]::IsNullOrWhiteSpace($account))  { $missing += "gf2-account"  }
-    if ([string]::IsNullOrWhiteSpace($password)) { $missing += "gf2-password" }
+    if ([string]::IsNullOrWhiteSpace($account))  { $missing += 'gf2-account' }
+    if ([string]::IsNullOrWhiteSpace($password)) { $missing += 'gf2-password' }
 
-    if ($missing.Count -eq 0) {
-        return @{ Account = $account; Password = $password }
+    if ($missing.Count -gt 0) {
+        Write-Log "Creds: '$Path' missing $($missing -join ', ')" 'WARN'
+        if (-not (Test-IsInteractiveSession)) {
+            throw "Missing credentials ($($missing -join ', ')) in non-interactive session."
+        }
+        Write-Host ''
+        Write-Host "  Enter credentials (password saved via Windows DPAPI). Press Enter to abort."
+        if ([string]::IsNullOrWhiteSpace($account))  { $account = (Read-Host '  gf2-account').Trim() }
+        if ([string]::IsNullOrWhiteSpace($password)) { $password = Read-SecretFromConsole -Prompt '  gf2-password' }
+        if ([string]::IsNullOrWhiteSpace($account) -or [string]::IsNullOrWhiteSpace($password)) {
+            throw 'Aborted: credentials not provided.'
+        }
+        $needsSave = $true
     }
 
-    Write-Host ""
-    Write-Host "[SETUP] '$Path' is missing: $($missing -join ', ')" -ForegroundColor Yellow
-    Write-Host "        These keys are required to log in." -ForegroundColor Yellow
+    $protectedPass = Protect-LocalSecret -PlainText $password
+    if ([string]$store['gf2-account'] -ne $account)        { $store['gf2-account']  = $account;       $needsSave = $true }
+    if ([string]$store['gf2-password'] -ne $protectedPass) { $store['gf2-password'] = $protectedPass; $needsSave = $true }
 
-    if (-not ([Environment]::UserInteractive -and $Host.Name -ne "ServerRemoteHost")) {
-        throw "Missing credentials in '$Path', keys: $($missing -join ', '). Add them and re-run."
+    if ($needsSave) {
+        if (-not (Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $bbsSlotName))) {
+            throw "Failed to save credentials to '$Path'."
+        }
+        Write-Log "Creds: encrypted credentials saved to $Path" 'OK'
     }
-
-    Write-Host ""
-    Write-Host "  Enter credentials now, they will be saved to $Path." -ForegroundColor Cyan
-    Write-Host "  Press Enter to abort." -ForegroundColor Cyan
-
-    if ([string]::IsNullOrWhiteSpace($account)) {
-        $account = Read-Host "  gf2-account  login account"
-    }
-    if ([string]::IsNullOrWhiteSpace($password)) {
-        $sec = Read-Host "  gf2-password login password" -AsSecureString
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-        try   { $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($account) -or [string]::IsNullOrWhiteSpace($password)) {
-        throw "Aborted: credentials were not provided."
-    }
-
-    $store["gf2-account"]  = $account
-    $store["gf2-password"] = $password
-    Save-TokenStore -Path $Path -Store $store
-
-    $verify = Read-TokenStore -Path $Path
-    if ([string]$verify["gf2-account"] -ne $account -or
-        [string]$verify["gf2-password"] -ne $password) {
-        throw "Failed to persist credentials to '$Path'. Check file permissions or whether another process holds the file."
-    }
-    Write-Host "[SETUP] Saved credentials to '$Path'." -ForegroundColor Green
 
     return @{ Account = $account; Password = $password }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Set-BbsToken / Clear-BbsToken
-#   Both only touch the bbs_community slot. Credentials live at the top
-#   level and are never touched here. -Credentials is used to restore
-#   gf2-account / gf2-password on write if Read-TokenStore lost them.
-# ---------------------------------------------------------------------
 function Set-BbsToken {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Token,
-        [Parameter(Mandatory = $true)][string]$Slot = "bbs_community",
-        [hashtable]$Credentials = $null
+        [string]$Slot = $bbsSlotName
     )
-
-    $store = Read-TokenStore -Path $Path
-    if ($Credentials) {
-        if ([string]::IsNullOrWhiteSpace([string]$store["gf2-account"]))  { $store["gf2-account"]  = $Credentials.Account  }
-        if ([string]::IsNullOrWhiteSpace([string]$store["gf2-password"])) { $store["gf2-password"] = $Credentials.Password }
-    }
-
+    $store = Read-JsonStore -Path $Path
     $state = $store[$Slot]
     if ($state -isnot [hashtable]) { $state = @{} }
+    $state['token']    = Protect-LocalSecret -PlainText $Token
+    $state['saved_at'] = (Get-BeijingNow).ToString('o')
+    $store[$Slot]      = $state
 
-    $state["token"]    = $Token
-    $state["saved_at"] = (Get-Date).ToString("o")
-    $store[$Slot] = $state
-    Save-TokenStore -Path $Path -Store $store
-    Write-Host "[INFO] Saved '$Slot' token to $Path"
+    $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $Slot)
+    Write-Log "Token: saved ($Slot)" 'OK'
 }
 
 function Clear-BbsToken {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Slot = "bbs_community",
-        [hashtable]$Credentials = $null
+        [string]$Slot = $bbsSlotName
     )
-
-    $store = Read-TokenStore -Path $Path
-    if ($Credentials) {
-        if ([string]::IsNullOrWhiteSpace([string]$store["gf2-account"]))  { $store["gf2-account"]  = $Credentials.Account  }
-        if ([string]::IsNullOrWhiteSpace([string]$store["gf2-password"])) { $store["gf2-password"] = $Credentials.Password }
-    }
-
+    $store = Read-JsonStore -Path $Path
     $state = $store[$Slot]
     if ($state -is [hashtable]) {
-        $state.Remove("token")
-        $state.Remove("saved_at")
+        $state.Remove('token')
+        $state.Remove('saved_at')
         if ($state.Count -eq 0) { $store.Remove($Slot) } else { $store[$Slot] = $state }
-        Save-TokenStore -Path $Path -Store $store
-        Write-Host "[INFO] Cleared cached token in '$Slot' (credentials kept)."
-    }
-    elseif ($Credentials) {
-        Save-TokenStore -Path $Path -Store $store
+        $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $Slot)
+        Write-Log "Token: cleared cached token ($Slot)" 'INFO'
     }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Clear-BbsCredentials
-#   Drops gf2-account / gf2-password / bbs_community from the shared
-#   store. Called when the login endpoint rejects the credentials.
-# ---------------------------------------------------------------------
 function Clear-BbsCredentials {
     param([Parameter(Mandatory = $true)][string]$Path)
-
-    $store = Read-TokenStore -Path $Path
-
+    $store = Read-JsonStore -Path $Path
     $changed = $false
-    if ($store.ContainsKey("gf2-account"))   { $store.Remove("gf2-account");   $changed = $true }
-    if ($store.ContainsKey("gf2-password"))  { $store.Remove("gf2-password");  $changed = $true }
-    if ($store.ContainsKey("bbs_community")) { $store.Remove("bbs_community"); $changed = $true }
-
+    foreach ($k in @('gf2-account', 'gf2-password', $bbsSlotName)) {
+        if ($store.ContainsKey($k)) { $store.Remove($k); $changed = $true }
+    }
     if ($changed) {
-        Save-TokenStore -Path $Path -Store $store
-        Write-Host "[WARN] Cleared gf2-account / gf2-password / bbs_community from '$Path'." -ForegroundColor Yellow
+        $null = Save-JsonStore -Path $Path -Store $store
+        Write-Log "Creds: cleared rejected credentials from $Path" 'WARN'
     }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Get-FieldOrNull
-# ---------------------------------------------------------------------
-function Get-FieldOrNull {
+function Save-BbsSignInCache {
     param(
-        $Object,
-        [string[]]$Names
+        [Parameter(Mandatory = $true)][string]$Today,
+        [Parameter(Mandatory = $true)][hashtable]$SignInRecord
     )
+    $store = Read-JsonStore -Path $tokenStoreFile
+    $state = $store[$bbsSlotName]
+    if ($state -isnot [hashtable]) { $state = @{} }
 
-    if ($null -eq $Object) { return $null }
-    foreach ($n in $Names) {
-        $v = $Object.$n
-        if ($null -ne $v -and "$v" -ne "") { return $v }
+    $cache = Prune-DailyCacheHashtable -Cache $state['daily_cache'] -Today $Today
+    $cache[$Today]        = @{ sign_in = $SignInRecord }
+    $state['daily_cache'] = $cache
+    $store[$bbsSlotName]  = $state
+    $null = Save-JsonStore -Path $tokenStoreFile -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $bbsSlotName)
+}
+
+function Get-BbsSignInCache {
+    param([Parameter(Mandatory = $true)][string]$Today)
+    $store = Read-JsonStore -Path $tokenStoreFile
+    $state = $store[$bbsSlotName]
+    if ($state -isnot [hashtable]) { return $null }
+    $cache = Prune-DailyCacheHashtable -Cache $state['daily_cache'] -Today $Today
+    if ($cache.ContainsKey($Today) -and $cache[$Today] -is [hashtable]) {
+        return $cache[$Today]['sign_in']
     }
     return $null
 }
 
 # ---------------------------------------------------------------------
-# Helper: Get-Md5Hex
-# ---------------------------------------------------------------------
-function Get-Md5Hex {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$PlainText
-    )
-
-    $md5 = [System.Security.Cryptography.MD5]::Create()
-    $bytes = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($PlainText))
-    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLower()
-}
-
-# ---------------------------------------------------------------------
-# Helper: Get-AesEncryptedString
+# Crypto & HTTP Helpers
 # ---------------------------------------------------------------------
 function Get-AesEncryptedString {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$PlainText
-    )
+    param([Parameter(Mandatory = $true)][string]$PlainText)
+    $keyBytes  = [System.Text.Encoding]::UTF8.GetBytes($aesKey)
+    $aes       = [System.Security.Cryptography.Aes]::Create()
+    $encryptor = $null
+    try {
+        $aes.Key     = $keyBytes
+        $aes.IV      = $keyBytes
+        $aes.Mode    = [System.Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
 
-    $keyBytes = [System.Text.Encoding]::UTF8.GetBytes($aesKey)
-
-    $aes = [System.Security.Cryptography.Aes]::Create()
-    $aes.Key     = $keyBytes
-    $aes.IV      = $keyBytes
-    $aes.Mode    = [System.Security.Cryptography.CipherMode]::CBC
-    $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-
-    $encryptor = $aes.CreateEncryptor()
-    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
-    $cipherBytes = $encryptor.TransformFinalBlock($plainBytes, 0, $plainBytes.Length)
-
-    $base64 = [Convert]::ToBase64String($cipherBytes)
-    $base64 = $base64.Replace('+', '-').Replace('/', '_').TrimEnd('=')
-
-    $encryptor.Dispose()
-    $aes.Dispose()
-
-    return $base64
+        $encryptor   = $aes.CreateEncryptor()
+        $plainBytes  = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
+        $cipherBytes = $encryptor.TransformFinalBlock($plainBytes, 0, $plainBytes.Length)
+        return ([Convert]::ToBase64String($cipherBytes)).Replace('+', '-').Replace('/', '_').TrimEnd('=')
+    } finally {
+        if ($encryptor) { $encryptor.Dispose() }
+        $aes.Dispose()
+    }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Send-CorsPreflight
-#   Emulates the browser's OPTIONS request before every real call.
-# ---------------------------------------------------------------------
 function Send-CorsPreflight {
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Uri,
-
-        [Parameter(Mandatory = $true)]
-        [string[]]$RequestHeaders,
-
-        [string]$Method = "POST"
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string[]]$RequestHeaders,
+        [string]$Method = 'POST'
     )
-
     $optionsHeaders = @{
-        "accept"                         = "*/*"
-        "accept-encoding"                = "gzip, deflate, br, zstd"
-        "accept-language"                = "en-US,en;q=0.9,zh-Hans;q=0.8,zh;q=0.7"
-        "access-control-request-headers" = ($RequestHeaders -join ",")
-        "access-control-request-method"  = $Method
-        "origin"                         = $bbsOrigin
-        "referer"                        = $bbsReferer
-        "sec-fetch-dest"                 = "empty"
-        "sec-fetch-mode"                 = "cors"
-        "sec-fetch-site"                 = "same-site"
-        "user-agent"                     = $baseHeaders["user-agent"]
+        'accept'                         = '*/*'
+        'accept-encoding'                = 'gzip, deflate, br, zstd'
+        'accept-language'                = 'en-US,en;q=0.9,zh-Hans;q=0.8,zh;q=0.7'
+        'access-control-request-headers' = ($RequestHeaders -join ',')
+        'access-control-request-method'  = $Method
+        'origin'                         = $bbsOrigin
+        'referer'                        = $bbsReferer
+        'sec-fetch-dest'                 = 'empty'
+        'sec-fetch-mode'                 = 'cors'
+        'sec-fetch-site'                 = 'same-site'
+        'user-agent'                     = $baseHeaders['user-agent']
     }
 
     try {
-        $resp = Invoke-WebRequest -UseBasicParsing -Uri $Uri -Method OPTIONS `
-            -Headers $optionsHeaders -ErrorAction Stop
-
-        Write-Host "[CORS] OPTIONS $Uri -> HTTP $($resp.StatusCode)"
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $Uri -Method OPTIONS -Headers $optionsHeaders -TimeoutSec 30 -ErrorAction Stop
+        Write-Log "OPTIONS $(Get-UriPath -Url $Uri) -> HTTP $($resp.StatusCode)" 'CORS'
         if ($resp.StatusCode -ne 204 -and ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300)) {
             throw "OPTIONS preflight rejected with HTTP $($resp.StatusCode)"
         }
-    }
-    catch {
-        Write-Host "[ERROR] OPTIONS Preflight Failed for $Uri : $_"
+    } catch {
+        $errInfo = Read-HttpErrorResponse -Exception $_.Exception
+        if ($errInfo.StatusCode -gt 0) {
+            Write-Log "OPTIONS $(Get-UriPath -Url $Uri) -> HTTP $($errInfo.StatusCode)" 'ERROR'
+        } else {
+            Write-Log "OPTIONS preflight failed: $($_.Exception.Message)" 'ERROR'
+        }
         throw
     }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-BbsApiRequest
-#   Every call: OPTIONS preflight -> short jitter sleep -> real request.
-# ---------------------------------------------------------------------
 function Invoke-BbsApiRequest {
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [ValidateSet("GET", "POST")]
-        [string]$Method = "POST",
-
-        [string]$Body = "{}",
-
+        [Parameter(Mandatory = $true)][string]$Path,
+        [ValidateSet('GET', 'POST')][string]$Method = 'POST',
+        [string]$Body = '{}',
         [string]$Token = $null
     )
-
     $uri = "$bbsBaseUri$Path"
     $headers = @{
-        "accept"             = "application/json"
-        "accept-encoding"    = "identity"
-        "accept-language"    = "en-US,en;q=0.9,zh-Hans;q=0.8,zh;q=0.7"
-        "origin"             = $bbsOrigin
-        "referer"            = $bbsReferer
-        "sec-ch-ua"          = "`"Microsoft Edge`";v=`"152`", `"Not?A_Brand`";v=`"24`", `"Chromium`";v=`"152`", `"Vivaldi`";v=`"8.2`""
-        "sec-ch-ua-mobile"   = "?0"
-        "sec-ch-ua-platform" = "`"Windows`""
-        "sec-fetch-dest"     = "empty"
-        "sec-fetch-mode"     = "cors"
-        "sec-fetch-site"     = "same-site"
-        "user-agent"         = $baseHeaders["user-agent"]
-        "content-type"       = "application/json"
+        'accept'             = 'application/json'
+        'accept-encoding'    = 'identity'
+        'accept-language'    = 'en-US,en;q=0.9,zh-Hans;q=0.8,zh;q=0.7'
+        'origin'             = $bbsOrigin
+        'referer'            = $bbsReferer
+        'sec-ch-ua'          = '"Microsoft Edge";v="152", "Not?A_Brand";v="24", "Chromium";v="152", "Vivaldi";v="8.2"'
+        'sec-ch-ua-mobile'   = '?0'
+        'sec-ch-ua-platform' = '"Windows"'
+        'sec-fetch-dest'     = 'empty'
+        'sec-fetch-mode'     = 'cors'
+        'sec-fetch-site'     = 'same-site'
+        'user-agent'         = $baseHeaders['user-agent']
+        'content-type'       = 'application/json'
     }
 
     if ($Token) {
-        $headers["authorization"] = $Token
-        $requestHeaders = @("authorization", "content-type")
-    }
-    else {
-        $requestHeaders = @("content-type")
+        $headers['authorization'] = $Token
+        $requestHeaders = @('authorization', 'content-type')
+    } else {
+        $requestHeaders = @('content-type')
     }
 
     Send-CorsPreflight -Uri $uri -RequestHeaders $requestHeaders -Method $Method
-
     Start-Sleep -Milliseconds (Get-Random -Minimum 20 -Maximum 50)
 
-    Write-Host "[REQUEST] $Method $uri"
-    if ($Method -eq "POST") {
-        $resp = Invoke-WebRequest -UseBasicParsing -Uri $uri -Method $Method `
-            -Headers $headers -ContentType "application/json" -Body $Body
+    Write-Log "$Method $uri" 'REQUEST'
+    try {
+        if ($Method -eq 'POST') {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $uri -Method $Method -Headers $headers -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($Body)) -TimeoutSec 30 -ErrorAction Stop
+        } else {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $uri -Method $Method -Headers $headers -TimeoutSec 30 -ErrorAction Stop
+        }
+        return @{ StatusCode = [int]$resp.StatusCode; Content = (Get-HttpResponseText -Response $resp) }
+    } catch {
+        $errInfo = Read-HttpErrorResponse -Exception $_.Exception
+        if ($errInfo.StatusCode -gt 0) {
+            return @{ StatusCode = $errInfo.StatusCode; Content = $errInfo.Body }
+        }
+        throw
     }
-    else {
-        $resp = Invoke-WebRequest -UseBasicParsing -Uri $uri -Method $Method -Headers $headers
-    }
-    return $resp
 }
 
-# ---------------------------------------------------------------------
-# Helper: Assert-Success
-#   Throws UnauthorizedAccessException for HTTP/API 401/403 so callers
-#   can trigger a token refresh path.
-# ---------------------------------------------------------------------
 function Assert-Success {
     param(
-        [Parameter(Mandatory = $true)]
-        $Response,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Context,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Path
+        [Parameter(Mandatory = $true)]$Response,
+        [Parameter(Mandatory = $true)][string]$Context,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MaxBodyLength = 600
     )
+    $statusCode = [int]$Response.StatusCode
+    $content    = [string]$Response.Content
 
-    if ($Response.StatusCode -ne 200) {
-        Write-Host "`n[ERROR] $Context - HTTP $($Response.StatusCode)`nFull Response:"
-        Write-Host $Response.Content
-        if ($script:AuthErrorCodes -contains [int]$Response.StatusCode) {
-            throw [System.UnauthorizedAccessException]::new(
-                "$Path HTTP $($Response.StatusCode) - token invalid or expired")
+    if ($statusCode -ne 200) {
+        Show-ApiResponse -UrlOrPath $Path -StatusCode $statusCode -Content $content -Level 'ERROR' -MaxBodyLength $MaxBodyLength
+        if ($script:AuthErrorCodes -contains $statusCode) {
+            throw [System.UnauthorizedAccessException]::new("$Path HTTP $statusCode - token invalid or expired")
         }
-        throw "Non-200 HTTP status encountered."
+        throw "$Context HTTP $statusCode error."
     }
 
-    $json = $Response.Content | ConvertFrom-Json
-    if ($json.Code -ne 0) {
-        $errDesc = $codeInfo["$($json.Code)"]
-        if (-not $errDesc) { $errDesc = "Unknown API Error" }
+    $json    = $content | ConvertFrom-Json
+    $apiCode = if ($null -ne $json.Code) { [int]$json.Code } else { 0 }
 
-        if ($script:AuthErrorCodes -contains [int]$json.Code) {
-            throw [System.UnauthorizedAccessException]::new(
-                "$Path API Code=$($json.Code) ($errDesc), Message=$($json.Message)")
+    if ($apiCode -ne 0) {
+        $errDesc = $codeInfo["$apiCode"]
+        if (-not $errDesc) { $errDesc = 'Unknown API Error' }
+        $lvl = if ($script:AuthErrorCodes -contains $apiCode) { 'WARN' } else { 'ERROR' }
+        Show-ApiResponse -UrlOrPath $Path -StatusCode $statusCode -ApiCode $apiCode -Content $content -Level $lvl -MaxBodyLength $MaxBodyLength
+
+        if ($script:AuthErrorCodes -contains $apiCode) {
+            throw [System.UnauthorizedAccessException]::new("$Path API Code=$apiCode ($errDesc), Message=$($json.Message)")
         }
-        throw "$Path API error: Code=$($json.Code) ($errDesc), Message=$($json.Message)"
+        throw "$Path API error: Code=$apiCode ($errDesc), Message=$($json.Message)"
     }
+
+    Show-ApiResponse -UrlOrPath $Path -StatusCode $statusCode -ApiCode $apiCode -Content $content -Level 'OK' -MaxBodyLength $MaxBodyLength
     return $json
 }
 
 # ---------------------------------------------------------------------
-# Helper: Write-ResponseInfo
-# ---------------------------------------------------------------------
-function Write-ResponseInfo {
-    param(
-        [Parameter(Mandatory = $true)]
-        [Microsoft.PowerShell.Commands.WebResponseObject]$Response,
-
-        [Parameter(Mandatory = $true)]
-        [int]$Code,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Prefix,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Description
-    )
-
-    Write-Host "$Prefix$Description -> HTTP $($Response.StatusCode) | API Code: $Code"
-    Write-Host "$($Response.Content)"
-}
-
-# ---------------------------------------------------------------------
-# Helper: Get-BbsToken
-#   Returns a usable BBS token (cached and validated, or freshly issued).
-#   Probes /community/member/info since that endpoint truly requires auth.
+# Auth & Token Recovery
 # ---------------------------------------------------------------------
 function Get-BbsToken {
     param(
-        [Parameter(Mandatory = $true)]
-        [hashtable]$Credentials,
-
+        [Parameter(Mandatory = $true)][hashtable]$Credentials,
         [int]$MaxRetries = 1
     )
-
-    $slot = "bbs_community"
-
     for ($attempt = 0; $attempt -le $MaxRetries; $attempt++) {
-
-        # --- 1. Try cached token ---
         if ($attempt -eq 0) {
-            $store = Read-TokenStore -Path $tokenStoreFile
-            $state = $store[$slot]
-            if ($state -is [hashtable] -and $state["token"]) {
-                try {
-                    $probeResp = Invoke-BbsApiRequest -Path "/community/member/info" -Method "POST" -Body "{}" -Token $state["token"]
-                    $null = Assert-Success $probeResp "(cached BBS token)" "/community/member/info"
-                    Write-Host "[INFO] Cached BBS token is valid, reusing.`n"
-                    return [string]$state["token"]
-                }
-                catch [System.UnauthorizedAccessException] {
-                    Write-Host "[WARN] Cached BBS token rejected, clearing token only: $($_.Exception.Message)"
-                    Clear-BbsToken -Path $tokenStoreFile -Slot $slot -Credentials $Credentials
-                }
-                catch {
-                    Write-Host "[ERROR] Cached BBS token probe failed (network): $($_.Exception.Message)"
-                    throw
+            $store = Read-JsonStore -Path $tokenStoreFile
+            $state = $store[$bbsSlotName]
+            if ($state -is [hashtable] -and $state['token']) {
+                $unprot = Unprotect-LocalSecret -StoredValue ([string]$state['token']) -SecretLabel 'bbs_community.token'
+                if ($unprot.Corrupted -or [string]::IsNullOrWhiteSpace($unprot.Value)) {
+                    Clear-BbsToken -Path $tokenStoreFile
+                } else {
+                    $cachedToken = $unprot.Value
+                    if ($unprot.WasPlaintext) { Set-BbsToken -Path $tokenStoreFile -Token $cachedToken }
+                    try {
+                        Write-Log 'Auth: verifying cached BBS token...' 'INFO'
+                        $probeResp = Invoke-BbsApiRequest -Path '/community/member/info' -Method 'POST' -Body '{}' -Token $cachedToken
+                        $null = Assert-Success -Response $probeResp -Context '(cached token)' -Path '/community/member/info'
+                        Write-Log 'Auth: cached token valid, reusing.' 'OK'
+                        return $cachedToken
+                    } catch [System.UnauthorizedAccessException] {
+                        Write-Log "Auth: cached token rejected: $($_.Exception.Message)" 'WARN'
+                        Clear-BbsToken -Path $tokenStoreFile
+                    }
                 }
             }
         }
 
-        # --- 2. Login with account/password ---
-        $passwdMd5      = Get-Md5Hex -PlainText $Credentials.Password
+        $passwdMd5      = Get-Md5Hex -Text $Credentials.Password
         $encAccountName = Get-AesEncryptedString -PlainText $Credentials.Account
         $encPasswd      = Get-AesEncryptedString -PlainText $passwdMd5
 
-        $loginBody = @{
+        $loginBody = ([ordered]@{
             account_name = $encAccountName
             passwd       = $encPasswd
-            source       = "phone"
-        } | ConvertTo-Json -Compress
+            source       = 'phone'
+        }) | ConvertTo-Json -Compress
 
-        Write-Host "`n[INFO] Logging into BBS community API to obtain token (attempt $($attempt + 1))..."
-        Write-Host "[DEBUG] Encrypted account_name: $encAccountName"
-        Write-Host "[DEBUG] Encrypted passwd      : $encPasswd"
+        Write-Log "Auth: logging in (attempt $($attempt + 1)/$($MaxRetries + 1))..." 'INFO'
+        $resp = Invoke-BbsApiRequest -Path '/login/account' -Method 'POST' -Body $loginBody
+        $json = $null
+        try { $json = $resp.Content | ConvertFrom-Json } catch { }
 
-        $resp = Invoke-BbsApiRequest -Path "/login/account" -Method "POST" -Body $loginBody
-        $json = $resp.Content | ConvertFrom-Json
-
-        if ($resp.StatusCode -ne 200 -or $json.Code -ne 0) {
-            $errDesc = if ($json.Code) { "Code=$($json.Code)" } else { "HTTP $($resp.StatusCode)" }
-            $errMsg  = "BBS login failed: $errDesc, Message=$($json.Message)"
-
-            # Login endpoint: any failure means the credentials are wrong.
-            # Clear gf2-account / gf2-password / bbs_community so the next
-            # run prompts for credentials again.
+        if ($resp.StatusCode -ne 200 -or $null -eq $json -or $json.Code -ne 0) {
+            $apiCode = if ($json -and $null -ne $json.Code) { [int]$json.Code } else { $null }
+            Show-ApiResponse -UrlOrPath '/login/account' -StatusCode $resp.StatusCode -ApiCode $apiCode -Content $resp.Content -Level 'ERROR' -MaxBodyLength 600
+            $errDesc = if ($null -ne $apiCode) { "Code=$apiCode" } else { "HTTP $($resp.StatusCode)" }
+            $errMsg  = if ($json -and $json.Message) { $json.Message } else { $resp.Content }
             Clear-BbsCredentials -Path $tokenStoreFile
-            throw $errMsg
+            throw "BBS login failed: $errDesc, Message=$errMsg"
         }
 
-        $token = $json.data.account.token
-        Write-Host "[OK] BBS token obtained successfully:`n$token`n"
+        Show-ApiResponse -UrlOrPath '/login/account' -StatusCode $resp.StatusCode -ApiCode $json.Code -Content $resp.Content -Level 'OK' -MaxBodyLength 600
+        $token = [string]$json.data.account.token
+        Write-Log ('Auth: token obtained (' + (Format-MaskedSecret -Text $token) + ')') 'OK'
+        Set-BbsToken -Path $tokenStoreFile -Token $token
 
-        Set-BbsToken -Path $tokenStoreFile -Slot $slot -Token $token -Credentials $Credentials
-
-        # --- 3. Sanity-verify the freshly issued token ---
         try {
-            $verifyResp = Invoke-BbsApiRequest -Path "/community/member/info" -Method "POST" -Body "{}" -Token $token
-            $null = Assert-Success $verifyResp "(new BBS token)" "/community/member/info"
+            $verifyResp = Invoke-BbsApiRequest -Path '/community/member/info' -Method 'POST' -Body '{}' -Token $token
+            $null = Assert-Success -Response $verifyResp -Context '(new token)' -Path '/community/member/info'
             return $token
-        }
-        catch [System.UnauthorizedAccessException] {
-            Write-Host "[WARN] Freshly issued token rejected by server: $($_.Exception.Message)"
-            Clear-BbsToken -Path $tokenStoreFile -Slot $slot -Credentials $Credentials
-            if ($attempt -ge $MaxRetries) {
-                throw "Failed to obtain a working BBS token after $($MaxRetries + 1) attempt(s)."
-            }
+        } catch [System.UnauthorizedAccessException] {
+            Write-Log "Auth: fresh token rejected: $($_.Exception.Message)" 'WARN'
+            Clear-BbsToken -Path $tokenStoreFile
+            if ($attempt -ge $MaxRetries) { throw "Failed to acquire valid BBS token after $($MaxRetries + 1) attempt(s)." }
             Start-Sleep -Seconds 1
-            continue
-        }
-        catch {
-            Write-Host "[WARN] Post-login verification had a network issue, using issued token: $($_.Exception.Message)"
+        } catch {
+            Write-Log "Auth: verification non-auth error, proceeding with issued token: $($_.Exception.Message)" 'WARN'
             return $token
         }
     }
 }
 
+function Invoke-WithTokenRecovery {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Action,
+        [Parameter(Mandatory = $true)][ref]$TokenRef,
+        [Parameter(Mandatory = $true)][hashtable]$Credentials
+    )
+    try {
+        & $Action
+    } catch [System.UnauthorizedAccessException] {
+        Write-Log "Auth: token expired mid-run, re-authenticating: $($_.Exception.Message)" 'WARN'
+        Clear-BbsToken -Path $tokenStoreFile
+        $TokenRef.Value = Get-BbsToken -Credentials $Credentials
+        & $Action
+    }
+}
+
 # ---------------------------------------------------------------------
-# Helper: Get-BbsCommanderInfo
+# Business Operations
 # ---------------------------------------------------------------------
 function Get-BbsCommanderInfo {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Token
-    )
-
+    param([Parameter(Mandatory = $true)][string]$Token)
     try {
-        $resp = Invoke-BbsApiRequest -Path "/community/member/info" -Method "POST" -Body "{}" -Token $Token
-        $json = Assert-Success $resp "(commander info)" "/community/member/info"
-    }
-    catch [System.UnauthorizedAccessException] {
+        $resp = Invoke-BbsApiRequest -Path '/community/member/info' -Method 'POST' -Body '{}' -Token $Token
+        $json = Assert-Success -Response $resp -Context '(commander info)' -Path '/community/member/info'
+    } catch [System.UnauthorizedAccessException] {
         throw
-    }
-    catch {
-        Write-Host "[WARN] Failed to fetch commander info: $_"
+    } catch {
+        Write-Log "Profile: failed to fetch commander info: $($_.Exception.Message)" 'WARN'
         return $null
     }
-
     if (-not $json.data -or -not $json.data.user) { return $null }
     return $json.data.user
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-BbsSignIn
-# ---------------------------------------------------------------------
 function Invoke-BbsSignIn {
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Token
+        [Parameter(Mandatory = $true)][string]$Token,
+        [Parameter(Mandatory = $true)][string]$Today
     )
+    Write-Host ''
+    Write-Log 'Sign-in: checking daily status...' 'INFO'
+    $respStatus = Invoke-BbsApiRequest -Path '/community/task/get_current_sign_in_status' -Method 'GET' -Token $Token
+    $jsonStatus = Assert-Success -Response $respStatus -Context '(sign status)' -Path '/community/task/get_current_sign_in_status'
 
-    Write-Host "[INFO] Checking BBS community sign-in status..."
-    $respStatus = Invoke-BbsApiRequest -Path "/community/task/get_current_sign_in_status" -Method "GET" -Token $Token
-    $jsonStatus = Assert-Success $respStatus "(BBS sign status)" "/community/task/get_current_sign_in_status"
-    $hasSignIn = $jsonStatus.data.has_sign_in
-    Write-ResponseInfo -Response $respStatus -Code $jsonStatus.Code -Prefix "[OK] " `
-        -Description "/community/task/get_current_sign_in_status has_sign_in=$hasSignIn"
-
-    if ($hasSignIn) {
-        Write-Host "[INFO] BBS community already signed in today, skipping."
+    if ([bool]$jsonStatus.data.has_sign_in) {
+        $si = Get-BbsSignInCache -Today $Today
+        if ($si -is [hashtable]) {
+            $detail = "EXP +$($si['exp']), $($si['item_name']) x$($si['item_count']), Score +$($si['score'])"
+            Write-Log "Sign-in: already done today ($detail)" 'SKIP'
+            $script:signInSummary = "already ($detail)"
+        } else {
+            Write-Log 'Sign-in: already done today, skipped' 'SKIP'
+            $script:signInSummary = 'already'
+        }
         return
     }
 
-    Write-Host "[INFO] BBS community not signed in yet, executing /community/task/sign_in..."
+    Write-Log 'Sign-in: executing...' 'INFO'
     Start-Sleep -Milliseconds (Get-Random -Minimum 300 -Maximum 600)
-    $respSign = Invoke-BbsApiRequest -Path "/community/task/sign_in" -Method "POST" -Body "{}" -Token $Token
-    $jsonSign = Assert-Success $respSign "(BBS sign_in)" "/community/task/sign_in"
+    $respSign = Invoke-BbsApiRequest -Path '/community/task/sign_in' -Method 'POST' -Body '{}' -Token $Token
+    $jsonSign = Assert-Success -Response $respSign -Context '(sign_in)' -Path '/community/task/sign_in'
 
-    $data = $jsonSign.data
-    $rewardDesc = "EXP +$($data.get_exp), Item: $($data.get_item_name) x$($data.get_item_count), Score +$($data.get_score)"
-    Write-ResponseInfo -Response $respSign -Code $jsonSign.Code -Prefix "[OK] " `
-        -Description "/community/task/sign_in $rewardDesc"
+    $d = $jsonSign.data
+    $signInRecord = @{
+        exp        = [int]$d.get_exp
+        item_name  = [string]$d.get_item_name
+        item_count = [int]$d.get_item_count
+        score      = [int]$d.get_score
+        signed_at  = (Get-BeijingNow).ToString('yyyy-MM-dd HH:mm:ss')
+    }
+    Save-BbsSignInCache -Today $Today -SignInRecord $signInRecord
+
+    $detail = "EXP +$($signInRecord.exp), $($signInRecord.item_name) x$($signInRecord.item_count), Score +$($signInRecord.score)"
+    Write-Log "Sign-in: OK ($detail)" 'OK'
+    $script:signInSummary = "OK ($detail)"
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-BbsDailyBrowseAndLike
-# ---------------------------------------------------------------------
 function Invoke-BbsDailyBrowseAndLike {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Token
-    )
+    param([Parameter(Mandatory = $true)][string]$Token)
 
-    Write-Host "`n[INFO] Querying BBS daily task progress..."
-    $respTasks = Invoke-BbsApiRequest -Path "/community/task/get_current_task_list" -Method "GET" -Token $Token
-    $jsonTasks = Assert-Success $respTasks "(daily tasks)" "/community/task/get_current_task_list"
+    Write-Host ''
+    Write-Log 'Tasks: querying browse & like progress...' 'INFO'
+    $respTasks = Invoke-BbsApiRequest -Path '/community/task/get_current_task_list' -Method 'GET' -Token $Token
+    $jsonTasks = Assert-Success -Response $respTasks -Context '(daily tasks)' -Path '/community/task/get_current_task_list'
 
-    $browseTask = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq "浏览帖子" }
-    $likeTask   = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq "点赞帖子" }
+    $browseTask = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '浏览帖子' } | Select-Object -First 1
+    $likeTask   = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '点赞帖子' } | Select-Object -First 1
 
-    $browseDone = if ($browseTask) { [int]$browseTask.complete_count } else { 0 }
-    $likeDone   = if ($likeTask)   { [int]$likeTask.complete_count }   else { 0 }
-
+    $browseDone   = if ($browseTask) { [int]$browseTask.complete_count } else { 0 }
+    $likeDone     = if ($likeTask)   { [int]$likeTask.complete_count }   else { 0 }
     $browseNeeded = [Math]::Max(0, 3 - $browseDone)
     $likeNeeded   = [Math]::Max(0, 3 - $likeDone)
 
-    Write-Host "[INFO] Browse task: $browseDone/3, need $browseNeeded more"
-    Write-Host "[INFO] Like task  : $likeDone/3, need $likeNeeded more"
+    Write-Log "Tasks: browse $browseDone/3 (need $browseNeeded) | like $likeDone/3 (need $likeNeeded)" 'INFO'
 
     if ($browseNeeded -eq 0 -and $likeNeeded -eq 0) {
-        Write-Host "[INFO] Both browse and like tasks already completed, skipping."
+        Write-Log 'Tasks: browse and like already maxed, skipped' 'SKIP'
+        $script:browseProgress = "$browseDone/3 (maxed)"
+        $script:likeProgress   = "$likeDone/3 (maxed)"
         return
     }
 
     $pinnedIds = @()
-    Write-Host "`n[INFO] Fetching pinned announcement posts from category_id=1..."
-    $respTop = Invoke-BbsApiRequest -Path "/community/top?category_id=1" -Method "GET" -Token $Token
-    $jsonTop = Assert-Success $respTop "(top)" "/community/top"
-    foreach ($item in $jsonTop.data) {
+    Write-Log 'Tasks: fetching pinned topics (category_id=1)...' 'INFO'
+    $respTop = Invoke-BbsApiRequest -Path '/community/top?category_id=1' -Method 'GET' -Token $Token
+    $jsonTop = Assert-Success -Response $respTop -Context '(top)' -Path '/community/top'
+    foreach ($item in @($jsonTop.data)) {
         $tid = [int]$item.topic_id
         if ($tid -gt 0 -and $pinnedIds -notcontains $tid) { $pinnedIds += $tid }
     }
-    Write-Host "[INFO] Pinned announcement topic IDs: $($pinnedIds -join ', ')"
 
     $candidateIds = @($pinnedIds)
     if ($browseNeeded -gt 0 -and $candidateIds.Count -lt $browseNeeded) {
-        Write-Host "[INFO] Pulling additional topics from list for browsing..."
-        $listPath = "/community/topic/list?sort_type=1&category_id=1&query_type=1&theme_id=0" +
-                    "&pub_time=0&reply_time=0&update_time=0&hot_value=0&last_tid=0&is_new_mark=0"
-        $respList = Invoke-BbsApiRequest -Path $listPath -Method "GET" -Token $Token
-        $jsonList = Assert-Success $respList "(topic list)" "/community/topic/list"
-        foreach ($item in $jsonList.data.list) {
+        $listPath = '/community/topic/list?sort_type=1&category_id=1&query_type=1&theme_id=0' +
+                    '&pub_time=0&reply_time=0&update_time=0&hot_value=0&last_tid=0&is_new_mark=0'
+        $respList = Invoke-BbsApiRequest -Path $listPath -Method 'GET' -Token $Token
+        $jsonList = Assert-Success -Response $respList -Context '(topic list)' -Path '/community/topic/list'
+        foreach ($item in @($jsonList.data.list)) {
             $tid = [int]$item.topic_id
             if ($tid -gt 0 -and $candidateIds -notcontains $tid) { $candidateIds += $tid }
-            if ($candidateIds.Count -ge $browseNeeded + 2) { break }
+            if ($candidateIds.Count -ge ($browseNeeded + 2)) { break }
         }
     }
 
-    $browsed = 0
-    $likedAttempted = 0
-
+    $browsed   = 0
+    $likedOk   = 0
+    $unlikedOk = 0
     $pinnedTarget = @($pinnedIds | Select-Object -First 3)
-    if ($pinnedTarget.Count -eq 0) {
-        Write-Host "[WARN] No pinned announcement topics found."
-    }
 
     foreach ($tid in $pinnedTarget) {
         try {
             $detailPath = "/community/topic/{0}" -f $tid
-            $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method "GET" -Token $Token
-            $jsonDetail = Assert-Success $respDetail "(topic $tid)" "/community/topic"
-        }
-        catch {
-            Write-Host "[WARN] Failed to load topic $tid : $_"
+            $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method 'GET' -Token $Token
+            $jsonDetail = Assert-Success -Response $respDetail -Context "(topic $tid)" -Path $detailPath
+        } catch [System.UnauthorizedAccessException] {
+            throw
+        } catch {
+            Write-Log "Tasks: failed to load topic $tid : $($_.Exception.Message)" 'WARN'
             continue
         }
 
-        $title  = $jsonDetail.data.title
+        $title  = [string]$jsonDetail.data.title
         $isLike = [bool]$jsonDetail.data.is_like
 
         if ($browsed -lt $browseNeeded) {
             $browsed++
-            Write-Host "[OK] Browsed topic $tid '$title' -> $browsed/$browseNeeded"
+            Write-Log "Tasks: browsed $tid '$title' ($browsed/$browseNeeded)" 'OK'
             Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
         }
 
@@ -753,33 +573,40 @@ function Invoke-BbsDailyBrowseAndLike {
 
             if ($isLike) {
                 try {
-                    Invoke-BbsApiRequest -Path $likePath -Method "GET" -Token $Token | Out-Null
-                    Write-Host "[INFO] Topic $tid was already liked, cancelled first."
+                    $respPre = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
+                    $null = Assert-Success -Response $respPre -Context "(pre-unlike $tid)" -Path $likePath
+                    Write-Log "Tasks: pre-unliked topic $tid" 'INFO'
                     Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
-                }
-                catch {
-                    Write-Host "[WARN] Pre-cleanup failed for topic $tid : $_"
+                } catch [System.UnauthorizedAccessException] {
+                    throw
+                } catch {
+                    Write-Log "Tasks: pre-unlike failed ($tid): $($_.Exception.Message)" 'WARN'
                 }
             }
 
             try {
-                Invoke-BbsApiRequest -Path $likePath -Method "GET" -Token $Token | Out-Null
-                $likedAttempted++
-                Write-Host "[OK] Liked topic $tid '$title' -> attempted $likedAttempted/$($pinnedTarget.Count)"
+                $respLike = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
+                $null = Assert-Success -Response $respLike -Context "(like $tid)" -Path $likePath
+                $likedOk++
+                Write-Log "Tasks: liked $tid ($likedOk/$($pinnedTarget.Count))" 'OK'
                 Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
-            }
-            catch {
-                Write-Host "[WARN] Like failed for topic $tid : $_"
+            } catch [System.UnauthorizedAccessException] {
+                throw
+            } catch {
+                Write-Log "Tasks: like failed ($tid): $($_.Exception.Message)" 'WARN'
                 continue
             }
 
             try {
-                Invoke-BbsApiRequest -Path $likePath -Method "GET" -Token $Token | Out-Null
-                Write-Host "[OK] Un-liked topic $tid, state restored to not-liked."
+                $respUnlike = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
+                $null = Assert-Success -Response $respUnlike -Context "(unlike $tid)" -Path $likePath
+                $unlikedOk++
+                Write-Log "Tasks: unliked $tid" 'OK'
                 Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
-            }
-            catch {
-                Write-Host "[WARN] Un-like failed for topic $tid : $_"
+            } catch [System.UnauthorizedAccessException] {
+                throw
+            } catch {
+                Write-Log "Tasks: unlike failed ($tid): $($_.Exception.Message)" 'WARN'
             }
         }
     }
@@ -788,102 +615,79 @@ function Invoke-BbsDailyBrowseAndLike {
         foreach ($tid in $candidateIds) {
             if ($browsed -ge $browseNeeded) { break }
             if ($pinnedTarget -contains $tid) { continue }
-
             try {
                 $detailPath = "/community/topic/{0}" -f $tid
-                $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method "GET" -Token $Token
-                $jsonDetail = Assert-Success $respDetail "(topic $tid)" "/community/topic"
+                $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method 'GET' -Token $Token
+                $jsonDetail = Assert-Success -Response $respDetail -Context "(topic $tid)" -Path $detailPath
+                $browsed++
+                Write-Log "Tasks: browsed $tid '$($jsonDetail.data.title)' ($browsed/$browseNeeded)" 'OK'
+                Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
+            } catch [System.UnauthorizedAccessException] {
+                throw
+            } catch {
+                Write-Log "Tasks: failed to load topic $tid : $($_.Exception.Message)" 'WARN'
             }
-            catch {
-                Write-Host "[WARN] Failed to load topic $tid : $_"
-                continue
-            }
-
-            $browsed++
-            $title = $jsonDetail.data.title
-            Write-Host "[OK] Browsed topic $tid '$title' -> $browsed/$browseNeeded"
-            Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
         }
     }
 
-    Write-Host "`n[INFO] Browsed $browsed topic entries, attempted $likedAttempted like on pinned topics."
+    $script:browseProgress = if ($browseNeeded -eq 0) { "$browseDone/3 (maxed)" } else { "$browseDone -> $([Math]::Min(3, $browseDone + $browsed))/3" }
+    $script:likeProgress   = if ($likeNeeded -eq 0) { "$likeDone/3 (maxed)" } else { "$likeDone -> $([Math]::Min(3, $likeDone + $likedOk))/3 (unliked: $unlikedOk)" }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-BbsDailyShare
-# ---------------------------------------------------------------------
 function Invoke-BbsDailyShare {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Token
-    )
+    param([Parameter(Mandatory = $true)][string]$Token)
 
-    Write-Host "`n[INFO] Checking BBS daily share task status..."
-    $respTasks = Invoke-BbsApiRequest -Path "/community/task/get_current_task_list" -Method "GET" -Token $Token
-    $jsonTasks = Assert-Success $respTasks "(daily tasks)" "/community/task/get_current_task_list"
+    Write-Host ''
+    Write-Log 'Share: checking daily share task...' 'INFO'
+    $respTasks = Invoke-BbsApiRequest -Path '/community/task/get_current_task_list' -Method 'GET' -Token $Token
+    $jsonTasks = Assert-Success -Response $respTasks -Context '(daily tasks)' -Path '/community/task/get_current_task_list'
 
-    $shareTask = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq "分享帖子" }
+    $shareTask = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '分享帖子' } | Select-Object -First 1
     $shareDone = if ($shareTask) { [int]$shareTask.complete_count } else { 0 }
 
-    Write-Host "[INFO] Share task: $shareDone/1"
-
     if ($shareDone -ge 1) {
-        Write-Host "[INFO] Share task already completed today, skipping."
+        Write-Log "Share: already done ($shareDone/1), skipped" 'SKIP'
+        $script:shareSummary = "$shareDone/1 (maxed)"
         return
     }
 
-    $respTop = Invoke-BbsApiRequest -Path "/community/top?category_id=1" -Method "GET" -Token $Token
-    $jsonTop = Assert-Success $respTop "(top)" "/community/top"
+    $respTop = Invoke-BbsApiRequest -Path '/community/top?category_id=1' -Method 'GET' -Token $Token
+    $jsonTop = Assert-Success -Response $respTop -Context '(top)' -Path '/community/top'
 
-    $shareTid = 0
-    if ($jsonTop.data -and $jsonTop.data.Count -gt 0) {
-        $shareTid = [int]$jsonTop.data[0].topic_id
-    }
-    if ($shareTid -le 0) {
-        throw "Cannot find any pinned announcement topic for the share task."
-    }
+    $shareTid = if ($jsonTop.data -and $jsonTop.data.Count -gt 0) { [int]$jsonTop.data[0].topic_id } else { 0 }
+    if ($shareTid -le 0) { throw 'No pinned topic found for share task.' }
 
     $sharePath = "/community/topic/share/{0}?id={0}" -f $shareTid
-    Write-Host "[INFO] Executing share for topic $shareTid..."
-    $respShare = Invoke-BbsApiRequest -Path $sharePath -Method "GET" -Token $Token
-    $jsonShare = Assert-Success $respShare "(share)" "/community/topic/share"
-
-    Write-ResponseInfo -Response $respShare -Code $jsonShare.Code -Prefix "[OK] " `
-        -Description "/community/topic/share/$shareTid author=$($jsonShare.data.author), title=$($jsonShare.data.title)"
+    Write-Log "Share: sharing topic $shareTid..." 'INFO'
+    $respShare = Invoke-BbsApiRequest -Path $sharePath -Method 'GET' -Token $Token
+    $jsonShare = Assert-Success -Response $respShare -Context '(share)' -Path $sharePath
+    $script:shareSummary = "0 -> 1/1 (topic $shareTid)"
+    Write-Log "Share: OK ($($jsonShare.data.title))" 'OK'
 }
 
-# ---------------------------------------------------------------------
-# Helper: Invoke-BbsDailyExchange
-#   Wishlist value is the max number of exchanges per run, capped by the
-#   server-side remaining quota.
-# ---------------------------------------------------------------------
 function Invoke-BbsDailyExchange {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Token
-    )
+    param([Parameter(Mandatory = $true)][string]$Token)
 
-    Write-Host "`n[INFO] Fetching BBS community exchange list..."
-    $respList = Invoke-BbsApiRequest -Path "/community/item/exchange_list" -Method "GET" -Token $Token
-    $jsonList = Assert-Success $respList "(exchange list)" "/community/item/exchange_list"
+    Write-Host ''
+    Write-Log 'Exchange: fetching exchange list...' 'INFO'
+    $respList = Invoke-BbsApiRequest -Path '/community/item/exchange_list' -Method 'GET' -Token $Token
+    $jsonList = Assert-Success -Response $respList -Context '(exchange list)' -Path '/community/item/exchange_list'
 
-    $items = $jsonList.data.list
-    if (-not $items -or $items.Count -eq 0) {
-        Write-Host "[INFO] No exchange items available."
+    $items = @($jsonList.data.list)
+    if ($items.Count -eq 0) {
+        Write-Log 'Exchange: no items available' 'INFO'
         return
     }
 
-    Write-Host "[INFO] Current exchange list, server-side:"
     foreach ($it in $items) {
         $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
-        $wish   = if ($exchangeConfig.ContainsKey([string]$it.item_name)) { $exchangeConfig[[string]$it.item_name] } else { "-" }
-        Write-Host ("  - exchange_id={0}, name='{1}', count={2}, use_score={3}, cycle={4}, exchanged={5}/{6}, remaining={7}, wish={8}" -f `
+        $wish   = if ($exchangeConfig.ContainsKey([string]$it.item_name)) { $exchangeConfig[[string]$it.item_name] } else { '-' }
+        Write-Host ("  - id={0,-3} {1,-8} x{2,-4} cost={3,-4} cycle={4,-6} done={5}/{6} rem={7} wish={8}" -f `
             $it.exchange_id, $it.item_name, $it.item_count, $it.use_score, $it.cycle, `
             $it.exchange_count, $it.max_exchange_count, $remain, $wish)
     }
 
-    Write-Host "`n[INFO] Processing wishlist..."
-
+    $thisRun = @()
     foreach ($it in $items) {
         $id      = [int]$it.exchange_id
         $name    = [string]$it.item_name
@@ -891,240 +695,163 @@ function Invoke-BbsDailyExchange {
         $doneCnt = [int]$it.exchange_count
         $remain  = $maxCnt - $doneCnt
 
-        if (-not $exchangeConfig.ContainsKey($name)) {
-            Write-Host "[INFO] Skip '$name', not in exchange wishlist."
-            continue
-        }
-
+        if (-not $exchangeConfig.ContainsKey($name)) { continue }
         $targetCount = [int]$exchangeConfig[$name]
         if ($targetCount -le 0) {
-            Write-Host "[INFO] Skip '$name', disabled in wishlist."
+            Write-Log "Exchange: skip '$name' (disabled)" 'SKIP'
             continue
         }
         if ($remain -le 0) {
-            Write-Host "[INFO] Skip '$name', already exchanged $doneCnt/$maxCnt."
+            Write-Log "Exchange: skip '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
             continue
         }
 
         $toExchange = [Math]::Min($targetCount, $remain)
-        if ($toExchange -lt $targetCount) {
-            Write-Host "[INFO] '$name' wishlist wants $targetCount, server allows only $remain, will exchange $toExchange."
-        }
-        else {
-            Write-Host "[INFO] '$name' will exchange $toExchange time entries, remaining quota $remain/$maxCnt."
-        }
+        Write-Log "Exchange: '$name' x$toExchange (wish $targetCount, rem $remain)" 'INFO'
 
+        $okTimes = 0
         for ($i = 1; $i -le $toExchange; $i++) {
-            $body = @{ exchange_id = $id } | ConvertTo-Json -Compress
-            Write-Host "[REQUEST] POST $bbsBaseUri/community/item/exchange exchange_id=$id, name='$name', count=$($it.item_count), attempt $i/$toExchange"
-            $respEx = Invoke-BbsApiRequest -Path "/community/item/exchange" -Method "POST" -Body $body -Token $Token
-            $jsonEx = Assert-Success $respEx "(exchange)" "/community/item/exchange"
-            Write-ResponseInfo -Response $respEx -Code $jsonEx.Code -Prefix "[OK] " `
-                -Description "/community/item/exchange exchange_id=$id, name='$name', attempt $i/$toExchange"
-
+            $body   = ([ordered]@{ exchange_id = $id }) | ConvertTo-Json -Compress
+            $respEx = Invoke-BbsApiRequest -Path '/community/item/exchange' -Method 'POST' -Body $body -Token $Token
+            $null   = Assert-Success -Response $respEx -Context "(exchange $name #$i)" -Path '/community/item/exchange'
+            $okTimes++
+            Write-Log "Exchange: '$name' x$($it.item_count) ($i/$toExchange) OK" 'OK'
             Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
         }
+        if ($okTimes -gt 0) {
+            $thisRun += "$name x$($it.item_count) (x$okTimes)"
+        }
     }
+    $script:exchangeThisRun = $thisRun
 
-    Write-Host "`n[INFO] Refreshing exchange list after operations..."
-    $respList2 = Invoke-BbsApiRequest -Path "/community/item/exchange_list" -Method "GET" -Token $Token
-    $jsonList2 = Assert-Success $respList2 "(exchange list refresh)" "/community/item/exchange_list"
-
-    Write-Host "[INFO] Updated exchange list, server-side:"
-    foreach ($it in $jsonList2.data.list) {
-        $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
-        Write-Host ("  - exchange_id={0}, name='{1}', exchanged={2}/{3}, remaining={4}" -f `
-            $it.exchange_id, $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
+    Write-Log 'Exchange: refreshing list...' 'INFO'
+    $respList2 = Invoke-BbsApiRequest -Path '/community/item/exchange_list' -Method 'GET' -Token $Token
+    $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
+    $script:exchangeListSnapshot = @($jsonList2.data.list)
+    foreach ($it in $script:exchangeListSnapshot) {
+        if ($exchangeConfig.ContainsKey([string]$it.item_name)) {
+            $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
+            Write-Host ("  - {0,-8} done={1}/{2} rem={3}" -f $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
+        }
     }
 }
 
-# ---------------------------------------------------------------------
-# Helper: Get-BbsTodayScoreSummary
-# ---------------------------------------------------------------------
 function Get-BbsTodayScoreSummary {
     param(
-        [Parameter(Mandatory = $true)]
-        [string]$Token
+        [Parameter(Mandatory = $true)][string]$Token,
+        [Parameter(Mandatory = $true)][string]$Today
     )
-
-    $summary = @{
-        Gained  = 0
-        Spent   = 0
-        Entries = @()
-    }
-
+    Write-Host ''
+    $summary = @{ Gained = 0; Spent = 0; Entries = @() }
     try {
-        $resp = Invoke-BbsApiRequest -Path "/community/member/score_log?page_num=1&page_size=50" -Method "GET" -Token $Token
-        $json = Assert-Success $resp "(score log)" "/community/member/score_log"
-    }
-    catch [System.UnauthorizedAccessException] {
+        $resp = Invoke-BbsApiRequest -Path '/community/member/score_log?page_num=1&page_size=50' -Method 'GET' -Token $Token
+        $json = Assert-Success -Response $resp -Context '(score log)' -Path '/community/member/score_log'
+    } catch [System.UnauthorizedAccessException] {
         throw
-    }
-    catch {
-        Write-Host "[WARN] Failed to fetch score log: $_"
+    } catch {
+        Write-Log "Score: failed to fetch score log: $($_.Exception.Message)" 'WARN'
         return $summary
     }
 
     if (-not $json.data -or -not $json.data.list) { return $summary }
-
-    $today = (Get-Date).ToString("yyyy-MM-dd")
     foreach ($item in $json.data.list) {
-        $logTime = [string]$item.log_time
-        if (-not $logTime.StartsWith($today)) { continue }
-
+        if (-not ([string]$item.log_time).StartsWith($Today)) { continue }
         $score = [int]$item.score
         $summary.Entries += $item
         if ($score -ge 0) { $summary.Gained += $score }
         else              { $summary.Spent  += [Math]::Abs($score) }
     }
-
     return $summary
 }
 
 # ---------------------------------------------------------------------
-# Helper: Invoke-WithTokenRecovery
-#   On auth error: clear token only, re-login with stored credentials, retry once.
+# Main Flow
 # ---------------------------------------------------------------------
-function Invoke-WithTokenRecovery {
-    param(
-        [Parameter(Mandatory = $true)]
-        [scriptblock]$Action,
+$startTime = [DateTime]::UtcNow
+Write-ScriptBanner -Title 'GF2 BBS Daily Tasks'
 
-        [Parameter(Mandatory = $true)]
-        [ref]$TokenRef,
-
-        [Parameter(Mandatory = $true)]
-        [hashtable]$Credentials
-    )
-
-    try {
-        & $Action
-    }
-    catch [System.UnauthorizedAccessException] {
-        Write-Host "[WARN] Token rejected during operation, re-authenticating: $($_.Exception.Message)"
-        Clear-BbsToken -Path $tokenStoreFile -Slot "bbs_community" -Credentials $Credentials
-        $TokenRef.Value = Get-BbsToken -Credentials $Credentials
-        & $Action
-    }
-}
-
-# ---------------------------------------------------------------------
-# Main Execution Pipeline
-# ---------------------------------------------------------------------
-
-# 1. Load credentials from gf2-account / gf2-password; prompt and save if missing.
 try {
+    $today          = Get-BeijingDateString
     $bbsCredentials = Get-BbsCredentials -Path $tokenStoreFile
-    Write-Host "[INFO] Loaded credentials for account '$($bbsCredentials.Account)' from $tokenStoreFile"
-}
-catch {
-    Write-Host ""
-    Write-Host "[FATAL] $($_.Exception.Message)" -ForegroundColor Red
-    Write-Host ""
-    Write-Host "  To create '$tokenStoreFile' manually, run this once in PowerShell:" -ForegroundColor Cyan
-    Write-Host "  -------------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  @{ 'gf2-account' = 'your-phone'; 'gf2-password' = 'your-password' } |" -ForegroundColor DarkGray
-    Write-Host "      ConvertTo-Json | Set-Content -LiteralPath '$tokenStoreFile' -Encoding UTF8" -ForegroundColor DarkGray
-    Write-Host "  -------------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Log ('Creds: ' + (Format-MaskedPhone -PhoneNumber $bbsCredentials.Account)) 'INFO'
+
+    $bbsToken = Get-BbsToken -Credentials $bbsCredentials
+
+    Invoke-WithTokenRecovery -TokenRef ([ref]$bbsToken) -Credentials $bbsCredentials -Action {
+        $script:commanderInfo = Get-BbsCommanderInfo -Token $bbsToken
+        Invoke-BbsSignIn -Token $bbsToken -Today $today
+        Invoke-BbsDailyBrowseAndLike -Token $bbsToken
+        Invoke-BbsDailyShare -Token $bbsToken
+        Invoke-BbsDailyExchange -Token $bbsToken
+    }
+
+    $script:todayScore = Get-BbsTodayScoreSummary -Token $bbsToken -Today $today
+
+    Write-SummaryHeader -Title '[SUMMARY] GF2 BBS'
+    Write-Host "  - Sign-in  : $script:signInSummary"
+    Write-Host "  - Browse   : $script:browseProgress"
+    Write-Host "  - Like     : $script:likeProgress"
+    Write-Host "  - Share    : $script:shareSummary"
+    if ($script:exchangeThisRun.Count -gt 0) {
+        Write-Host ("  - Exchange : " + ($script:exchangeThisRun -join ', '))
+    } elseif ($script:exchangeListSnapshot.Count -gt 0) {
+        $quotaDesc = ($script:exchangeListSnapshot | Where-Object { $exchangeConfig.ContainsKey([string]$_.item_name) } | ForEach-Object {
+            "$($_.item_name) $($_.exchange_count)/$($_.max_exchange_count)"
+        }) -join ', '
+        Write-Host "  - Exchange : $quotaDesc"
+    } else {
+        Write-Host '  - Exchange : none'
+    }
+
+    Write-Host ''
+    Write-Host '[COMMANDER]'
+    if ($script:commanderInfo) {
+        $u = $script:commanderInfo
+        Write-Host '  [BBS]'
+        if ($u.nick_name) { Write-Host "    - Nickname : $($u.nick_name)" }
+        if ($u.uid)       { Write-Host "    - UID      : $($u.uid)" }
+        if ($u.level) {
+            if ($u.exp -and $u.next_lv_exp) {
+                Write-Host "    - Level    : $($u.level) (EXP $($u.exp)/$($u.next_lv_exp))"
+            } else {
+                Write-Host "    - Level    : $($u.level)"
+            }
+        }
+        if ($null -ne $u.score) { Write-Host "    - Score    : $($u.score)" }
+        if ($u.ip_location)     { Write-Host "    - IP Loc   : $([string]$u.ip_location)" }
+
+        Write-Host '  [Game]'
+        if (-not [bool]$u.show_game) {
+            Write-Host '    hidden by show_game setting'
+        } else {
+            if ($u.game_nick_name)       { Write-Host "    - Nickname : $($u.game_nick_name)" }
+            if ($u.game_uid)             { Write-Host "    - UID      : $($u.game_uid)" }
+            if ($u.game_commander_level) { Write-Host "    - Level    : $($u.game_commander_level)" }
+        }
+    } else {
+        Write-Host '  profile unavailable'
+    }
+
+    Write-Host ''
+    Write-Host "[TODAY'S SCORE]"
+    if ($script:todayScore) {
+        Write-Host ("  - Gained : +{0}" -f $script:todayScore.Gained)
+        Write-Host ("  - Spent  : -{0}" -f $script:todayScore.Spent)
+        Write-Host ("  - Net    : {0}"  -f ($script:todayScore.Gained - $script:todayScore.Spent))
+        if ($script:todayScore.Entries.Count -gt 0) {
+            Write-Host '  - Detail :'
+            foreach ($e in $script:todayScore.Entries) {
+                $s = [int]$e.score
+                $scoreText = if ($s -ge 0) { "+$s" } else { "$s" }
+                Write-Host ("      {0}  {1,5}  {2}" -f $e.log_time, $scoreText, $e.reason)
+            }
+        } else {
+            Write-Host '  no entries today'
+        }
+    }
+    Write-SummaryFooter -StartTime $startTime -HasError $false
+    exit 0
+} catch {
+    Write-Log "Fatal: $($_.Exception.Message)" 'FATAL'
     exit 1
 }
-
-# 2. Obtain a dedicated BBS token (reuse cached if valid, else re-login).
-$bbsToken = Get-BbsToken -Credentials $bbsCredentials
-
-# 3. Run the workload, one auto-recovery on 401/403.
-Invoke-WithTokenRecovery -TokenRef ([ref]$bbsToken) -Credentials $bbsCredentials -Action {
-    $script:commanderInfo = Get-BbsCommanderInfo -Token $bbsToken
-    Invoke-BbsSignIn -Token $bbsToken
-    Invoke-BbsDailyBrowseAndLike -Token $bbsToken
-    Invoke-BbsDailyShare -Token $bbsToken
-    Invoke-BbsDailyExchange -Token $bbsToken
-}
-
-# 4. Pull today's score log after all operations so this run is included.
-$script:todayScore = Get-BbsTodayScoreSummary -Token $bbsToken
-
-# 5. Summary
-Write-Host "`n========================================"
-Write-Host "[SUMMARY] BBS community tasks processed:"
-Write-Host "  - Login       : success"
-Write-Host "  - Sign-in     : completed"
-Write-Host "  - Daily tasks : browse + like auto-reverted + share"
-Write-Host "  - Exchange    : wishlist processed"
-
-# --- Commander profile ---
-Write-Host ""
-Write-Host "[COMMANDER]"
-if ($script:commanderInfo) {
-    $u = $script:commanderInfo
-
-    $bbsNick    = $u.nick_name
-    $bbsUid     = $u.uid
-    $bbsLevel   = $u.level
-    $bbsExp     = $u.exp
-    $bbsNextExp = $u.next_lv_exp
-    $bbsScore   = $u.score
-    $ipLoc      = if ($u.ip_location) { ([string]$u.ip_location).Trim() } else { $null }
-
-    $showGame   = [bool]$u.show_game
-    $gameNick   = $u.game_nick_name
-    $gameUid    = $u.game_uid
-    $gameLevel  = $u.game_commander_level
-
-    Write-Host "  [BBS]"
-    if ($bbsNick)  { Write-Host "    - Nickname   : $bbsNick" }
-    if ($bbsUid)   { Write-Host "    - UID        : $bbsUid" }
-    if ($bbsLevel) {
-        if ($bbsExp -and $bbsNextExp) {
-            Write-Host "    - Level      : $bbsLevel, EXP $bbsExp/$bbsNextExp"
-        } else {
-            Write-Host "    - Level      : $bbsLevel"
-        }
-    }
-    if ($null -ne $bbsScore) { Write-Host "    - Score      : $bbsScore" }
-    if ($ipLoc)    { Write-Host "    - IP location: $ipLoc" }
-
-    Write-Host "  [Game]"
-    if (-not $showGame) {
-        Write-Host "    hidden by user show_game setting"
-    }
-    else {
-        if ($gameNick)  { Write-Host "    - Nickname   : $gameNick" }
-        if ($gameUid)   { Write-Host "    - UID        : $gameUid" }
-        if ($gameLevel) { Write-Host "    - Level      : $gameLevel" }
-
-        if (-not ($gameNick -or $gameUid -or $gameLevel)) {
-            Write-Host "    game profile not returned by the API"
-        }
-    }
-}
-else {
-    Write-Host "  profile info not available from the API"
-}
-
-# --- Today's score accounting ---
-Write-Host ""
-Write-Host "[TODAY'S SCORE]"
-if ($script:todayScore) {
-    Write-Host ("  - Gained     : +{0}" -f $script:todayScore.Gained)
-    Write-Host ("  - Spent      : -{0}" -f $script:todayScore.Spent)
-    Write-Host ("  - Net change : {0}"  -f ($script:todayScore.Gained - $script:todayScore.Spent))
-
-    if ($script:todayScore.Entries.Count -gt 0) {
-        Write-Host "  - Detail:"
-        foreach ($e in $script:todayScore.Entries) {
-            $s    = [int]$e.score
-            $scoreText = if ($s -ge 0) { "+$s" } else { "$s" }
-            Write-Host ("      {0}  {1,5}  {2}" -f $e.log_time, $scoreText, $e.reason)
-        }
-    }
-    else {
-        Write-Host "  no entries logged today yet"
-    }
-}
-else {
-    Write-Host "  score log unavailable"
-}
-
-Write-Host "========================================"
-Write-Host "[DONE] Script finished successfully."
