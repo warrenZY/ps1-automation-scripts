@@ -1,35 +1,48 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    森空岛（多板区）每日任务自动完成 - 简洁调试版
+    Skyland multi-board daily automation.
 .DESCRIPTION
-    每个订阅板区按顺序完成：登岛检票 →（终末地）每日签到 → 每日任务
+    Per subscribed board: Board check-in -> Endfield game check-in -> Daily tasks.
 .NOTES
-    凭据文件 skyland-tokens.json 结构：
-      { "phone": "手机号", "password": "密码", "checkinRewards": { "日期": { "gameId": ["奖励"] } } }
+    Store layout (skyland-tokens.json):
+      {
+        "phone": "...",
+        "password": "dpapi:...",
+        "checkinRewards": { "yyyy-MM-dd": { "gameId": ["..."] } }
+      }
 #>
 
 [CmdletBinding()]
 param(
     [AllowNull()][string]$Phone,
     [AllowNull()][string]$Password,
-    [bool]$EnableGameCheckin   = $true,
-    [bool]$EnableScoreCheckin  = $true,
-    [bool]$EnableShare         = $true,
-    [bool]$EnableBrowse        = $true,
-    [bool]$EnableLike          = $true,
-    [bool]$EnableCancelLike    = $true,
+    [bool]$EnableGameCheckin     = $true,
+    [bool]$EnableScoreCheckin    = $true,
+    [bool]$EnableShare           = $true,
+    [bool]$EnableBrowse          = $true,
+    [bool]$EnableLike            = $true,
+    [bool]$EnableCancelLike      = $true,
     [int]$LikeCancelDelaySeconds = 2,
-    [int]$RequestIntervalMs    = 800
+    [int]$RequestIntervalMs      = 800
 )
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-try { Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop } catch { }
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$commonCandidates = @(
+    (Join-Path $scriptDir 'shared\Common.ps1'),
+    (Join-Path $scriptDir 'Common.ps1'),
+    (Join-Path (Split-Path $scriptDir -Parent) 'shared\Common.ps1')
+)
+$commonPath = $commonCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $commonPath) {
+    Write-Host '[FATAL] Missing Common.ps1 in shared\ or script directory.' -ForegroundColor Red
+    exit 1
+}
+. $commonPath
 
-# 全局 Cookie 会话维持
 $Script:WebSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 
-# Web 协议参数（Platform 3 免移动端天网 wtoken 校验）
+# Web protocol parameters (Platform 3 avoids mobile wtoken checks)
 $Script:Platform  = '3'
 $Script:HmacVName = '1.0.0'
 $Script:AppCode   = '4ca99fa6b56cc2ba'
@@ -40,15 +53,8 @@ $Script:AsBase    = 'https://as.hypergryph.com'
 $Script:Did       = ''
 $Script:Cred      = ''
 $Script:SignToken = ''
+$Script:StoreFile = Join-Path -Path $scriptDir -ChildPath 'skyland-tokens.json'
 
-$Script:CanOverwriteLine = $false
-try { $Script:CanOverwriteLine = -not [Console]::IsOutputRedirected } catch { }
-$Script:LineDirty = $false
-
-$storeDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-$Script:StoreFile = Join-Path -Path $storeDir -ChildPath 'skyland-tokens.json'
-
-# 板区名称映射
 function Get-SklandGameName {
     param([int]$GameId)
     switch ($GameId) {
@@ -58,7 +64,7 @@ function Get-SklandGameName {
         4   { return '泡姆泡姆' }
         100 { return '纳斯特港' }
         101 { return '开拓芯' }
-        default { return ('gameId=' + $GameId) }
+        default { return "gameId=$GameId" }
     }
 }
 
@@ -71,166 +77,43 @@ function Get-SklandAppCodeToGameId {
     }
 }
 
-function Clear-InlineProgressIfNeeded {
-    if ($Script:LineDirty) {
-        Write-Host ''
-        $Script:LineDirty = $false
+function ConvertFrom-SklandResponse {
+    param($Response)
+    $text = Get-HttpResponseText -Response $Response
+    try {
+        return @{ Text = $text; Json = ($text | ConvertFrom-Json) }
+    } catch {
+        $preview = if ($text.Length -gt 200) { $text.Substring(0, 200) + '...' } else { $text }
+        Write-Log "Non-JSON response: $preview" 'ERROR'
+        throw
     }
 }
 
-function Write-InlineProgress {
-    param([string]$Text)
-    if ($Script:CanOverwriteLine) {
-        $padded = $Text.PadRight(68)
-        Write-Host -NoNewline ("`r" + $padded)
-        $Script:LineDirty = $true
-    }
-}
-
-function Complete-InlineProgress {
-    param([string]$Message, [string]$Level = 'OK')
-    $line = '[' + $Level + '] ' + $Message
-    if ($Script:CanOverwriteLine -and $Script:LineDirty) {
-        $padded = $line.PadRight(68)
-        switch ($Level) {
-            'ERROR' { Write-Host ("`r" + $padded) -ForegroundColor Red }
-            'WARN'  { Write-Host ("`r" + $padded) -ForegroundColor Yellow }
-            default { Write-Host ("`r" + $padded) }
-        }
-        $Script:LineDirty = $false
-    } else {
-        Write-Log $Message $Level
-    }
-}
-
-function Write-Log {
-    param([string]$Message, [string]$Level = 'INFO')
-    Clear-InlineProgressIfNeeded
-    $line = '[' + $Level + '] ' + $Message
-    switch ($Level) {
-        'ERROR' { Write-Host $line -ForegroundColor Red }
-        'WARN'  { Write-Host $line -ForegroundColor Yellow }
-        default { Write-Host $line }
-    }
-}
-
-function Write-ApiResult {
+function Write-SklandApiResult {
     param(
         $Response,
         $Json,
-        [Parameter(Mandatory = $true)][string]$Desc,
-        [switch]$Quiet
+        [string]$RawText = '',
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ExtraInfo = ''
     )
-    $http = if ($Response) { $Response.StatusCode } else { '?' }
+    $http = if ($Response) { [int]$Response.StatusCode } else { 0 }
     $code = $null
     if ($null -ne $Json.code)       { $code = [int]$Json.code }
     elseif ($null -ne $Json.status) { $code = [int]$Json.status }
-    $tag = if ($null -eq $code -or $code -eq 0) { 'OK' } else { 'ERROR' }
-    Write-Log ($Desc + ' -> HTTP ' + $http + ' | API Code: ' + $code) $tag
-    if ((-not $Quiet -or ($null -ne $code -and $code -ne 0)) -and $Response) {
-        $text = if ($Response.Content -is [byte[]]) {
-            [System.Text.Encoding]::UTF8.GetString($Response.Content)
-        } else {
-            [string]$Response.Content
-        }
-        if ($text.Length -gt 600) { $text = $text.Substring(0, 600) + '...' }
-        Write-Host $text
-    }
+
+    $lvl = if ($null -eq $code -or $code -eq 0) { 'OK' } elseif ($code -eq 10001) { 'WARN' } else { 'ERROR' }
+    Show-ApiResponse -UrlOrPath $Path -StatusCode $http -ApiCode $code -Content $RawText -ExtraInfo $ExtraInfo -Level $lvl -MaxBodyLength 600
 }
 
-# 解析 HTTP 异常响应体与状态码
-function Read-HttpErrorResponse {
-    param($Exception)
-    $result = @{
-        StatusCode = 0
-        Body       = ''
-        Json       = $null
-    }
-    $resp = $Exception.Response
-    if ($null -eq $resp) { return $result }
-    try { $result.StatusCode = [int]$resp.StatusCode } catch { }
-    try {
-        $stream = $resp.GetResponseStream()
-        if ($null -ne $stream) {
-            if ($stream.CanSeek) { $stream.Position = 0 }
-            $contentEncoding = ''
-            try { $contentEncoding = [string]$resp.ContentEncoding } catch { }
-            if ($contentEncoding -match 'gzip') {
-                $gzipStream = New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress)
-                $reader = New-Object System.IO.StreamReader($gzipStream, [System.Text.Encoding]::UTF8)
-            } elseif ($contentEncoding -match 'deflate') {
-                $defStream = New-Object System.IO.Compression.DeflateStream($stream, [System.IO.Compression.CompressionMode]::Decompress)
-                $reader = New-Object System.IO.StreamReader($defStream, [System.Text.Encoding]::UTF8)
-            } else {
-                $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
-            }
-            $result.Body = $reader.ReadToEnd()
-            $reader.Dispose()
-        }
-    } catch { }
-    if (-not [string]::IsNullOrWhiteSpace($result.Body)) {
-        try { $result.Json = ($result.Body | ConvertFrom-Json) } catch { }
-    }
-    return $result
-}
-
-# 凭据管理
-function Read-CredentialStore {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return @{} }
-    try {
-        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
-        if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
-        $obj = $raw | ConvertFrom-Json
-        $store = @{}
-        foreach ($p in $obj.PSObject.Properties) { $store[$p.Name] = $p.Value }
-        return $store
-    } catch {
-        Write-Log ('[凭据] 读取失败: ' + $_.Exception.Message) 'WARN'
-        return @{}
-    }
-}
-
-function Save-CredentialStore {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Store
-    )
-    try {
-        $Store | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8
-    } catch {
-        Write-Log ('[凭据] 保存失败: ' + $_.Exception.Message) 'WARN'
-    }
-}
-
-function ConvertTo-CheckinRewardsHashtable {
-    param($Rewards)
-    $result = @{}
-    if ($null -eq $Rewards) { return $result }
-    $entries = @()
-    if ($Rewards -is [System.Collections.IDictionary]) {
-        foreach ($k in $Rewards.Keys) { $entries += @{ Key = [string]$k; Value = $Rewards[$k] } }
-    } else {
-        foreach ($p in $Rewards.PSObject.Properties) { $entries += @{ Key = [string]$p.Name; Value = $p.Value } }
-    }
-    foreach ($e in $entries) {
-        $dayHash = @{}
-        $day = $e.Value
-        if ($day -is [System.Collections.IDictionary]) {
-            foreach ($g in $day.Keys) { $dayHash[[string]$g] = @($day[$g]) }
-        } elseif ($null -ne $day) {
-            foreach ($gp in $day.PSObject.Properties) { $dayHash[[string]$gp.Name] = @($gp.Value) }
-        }
-        $result[$e.Key] = $dayHash
-    }
-    return $result
-}
-
+# ---------------------------------------------------------------------
+# Credentials & Check-in Reward Cache
+# ---------------------------------------------------------------------
 function Get-CachedCheckinAward {
-    param([hashtable]$Rewards, [string]$Today, [int]$GameId)
-    if ($null -eq $Rewards -or -not $Rewards.ContainsKey($Today)) { return @() }
+    param($Rewards, [string]$Today, [int]$GameId)
+    if ($Rewards -isnot [hashtable] -or -not $Rewards.ContainsKey($Today)) { return @() }
     $day = $Rewards[$Today]
-    if ($null -eq $day -or -not $day.ContainsKey([string]$GameId)) { return @() }
+    if ($day -isnot [hashtable] -or -not $day.ContainsKey([string]$GameId)) { return @() }
     return @($day[[string]$GameId])
 }
 
@@ -241,11 +124,8 @@ function Save-CheckinRewardCache {
         [Parameter(Mandatory = $true)][hashtable]$Rewards,
         [Parameter(Mandatory = $true)][string]$Today
     )
-    foreach ($k in @($Rewards.Keys)) {
-        if ($k -ne $Today) { $Rewards.Remove($k) }
-    }
-    $Store['checkinRewards'] = $Rewards
-    Save-CredentialStore -Path $Path -Store $Store
+    $Store['checkinRewards'] = Prune-DailyCacheHashtable -Cache $Rewards -Today $Today
+    $null = Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'checkinRewards')
 }
 
 function Get-SklandCredentials {
@@ -255,43 +135,48 @@ function Get-SklandCredentials {
         [AllowNull()][string]$PhoneOverride,
         [AllowNull()][string]$PasswordOverride
     )
+    $phone = if (-not [string]::IsNullOrWhiteSpace($PhoneOverride)) { $PhoneOverride.Trim() } else { [string]$Store['phone'] }
 
-    $phone    = if (-not [string]::IsNullOrWhiteSpace($PhoneOverride))    { $PhoneOverride }    else { [string]$Store['phone'] }
-    $password = if (-not [string]::IsNullOrWhiteSpace($PasswordOverride)) { $PasswordOverride } else { [string]$Store['password'] }
+    $needsSave = $false
+    $password  = ''
+    if (-not [string]::IsNullOrWhiteSpace($PasswordOverride)) {
+        $password = $PasswordOverride
+    } else {
+        $unprot = Unprotect-LocalSecret -StoredValue ([string]$Store['password']) -SecretLabel 'password'
+        if (-not $unprot.Corrupted) {
+            $password = $unprot.Value
+            if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) { $needsSave = $true }
+        }
+    }
 
     $missing = @()
     if ([string]::IsNullOrWhiteSpace($phone))    { $missing += 'phone' }
     if ([string]::IsNullOrWhiteSpace($password)) { $missing += 'password' }
 
     if ($missing.Count -gt 0) {
-        Write-Log ('[凭据] ' + $Path + ' 缺少: ' + ($missing -join ', ')) 'WARN'
-        if (-not ([Environment]::UserInteractive -and $Host.Name -ne 'ServerRemoteHost')) {
-            throw ('缺少凭据: ' + ($missing -join ', ') + '。请手动创建 ' + $Path)
+        Write-Log "Creds: '$Path' missing $($missing -join ', ')" 'WARN'
+        if (-not (Test-IsInteractiveSession)) {
+            throw "Missing credentials ($($missing -join ', ')) in non-interactive session."
         }
         Write-Host ''
-        Write-Host '  交互输入凭据，保存后下次不再询问。直接回车可中止。'
-        if ([string]::IsNullOrWhiteSpace($phone)) {
-            $phone = Read-Host '  phone    (鹰角通行证手机号)'
-        }
-        if ([string]::IsNullOrWhiteSpace($password)) {
-            $sec = Read-Host '  password (登录密码)' -AsSecureString
-            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-            try   { $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-            finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        }
+        Write-Host '  Enter credentials (password saved via Windows DPAPI). Press Enter to abort.'
+        if ([string]::IsNullOrWhiteSpace($phone))    { $phone = (Read-Host '  phone').Trim() }
+        if ([string]::IsNullOrWhiteSpace($password)) { $password = Read-SecretFromConsole -Prompt '  password' }
         if ([string]::IsNullOrWhiteSpace($phone) -or [string]::IsNullOrWhiteSpace($password)) {
-            throw '已中止: 凭据未提供。'
+            throw 'Aborted: credentials not provided.'
+        }
+        $needsSave = $true
+    }
+
+    $protectedPass = Protect-LocalSecret -PlainText $password
+    if ([string]$Store['phone'] -ne $phone)            { $Store['phone']    = $phone;         $needsSave = $true }
+    if ([string]$Store['password'] -ne $protectedPass) { $Store['password'] = $protectedPass; $needsSave = $true }
+
+    if ($needsSave) {
+        if (Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'checkinRewards')) {
+            Write-Log "Creds: encrypted credentials saved to $Path" 'OK'
         }
     }
-
-    $changed = $false
-    if ([string]$Store['phone']    -ne $phone)    { $Store['phone']    = $phone;    $changed = $true }
-    if ([string]$Store['password'] -ne $password) { $Store['password'] = $password; $changed = $true }
-    if ($changed) {
-        Save-CredentialStore -Path $Path -Store $Store
-        Write-Log ('[凭据] 已保存到 ' + $Path) 'OK'
-    }
-
     return @{ Phone = $phone; Password = $password }
 }
 
@@ -304,13 +189,9 @@ function Test-CredentialErrorMessage {
     return $false
 }
 
-function Format-MaskedPhone {
-    param([string]$PhoneNumber)
-    if ([string]::IsNullOrWhiteSpace($PhoneNumber) -or $PhoneNumber.Length -lt 7) { return $PhoneNumber }
-    return $PhoneNumber.Substring(0, 3) + '****' + $PhoneNumber.Substring($PhoneNumber.Length - 4)
-}
-
-# 加密原语
+# ---------------------------------------------------------------------
+# Crypto & Shumei Web Device ID
+# ---------------------------------------------------------------------
 function Get-HmacSha256Hex {
     param([string]$Key, [string]$Message)
     $hmac = New-Object System.Security.Cryptography.HMACSHA256
@@ -319,15 +200,6 @@ function Get-HmacSha256Hex {
         $hash = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Message))
         return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
     } finally { $hmac.Dispose() }
-}
-
-function Get-Md5Hex {
-    param([string]$Text)
-    $md5 = [System.Security.Cryptography.MD5]::Create()
-    try {
-        $hash = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
-        return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
-    } finally { $md5.Dispose() }
 }
 
 function Get-SklandSign {
@@ -342,7 +214,6 @@ function ConvertTo-HexString([byte[]]$bytes) {
     return $sb.ToString()
 }
 
-# ==================== 数美 Web 端设备指纹动态生成 ====================
 $Script:SmPublicKeyB64 = 'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCmxMNr7n8ZeT0tE1R9j/mPixoinPkeM+k4VGIn/s0k7N5rJAfnZ0eMER+QhwFvshzo0LNmeUkpR8uIlU/GEVr8mN28sKmwd2gpygqj0ePnBmOW4v0ZVwbSYK+izkhVFk2V/doLoMbWy6b+UnA8mkjvg0iYWRByfRsK2gdl7llqCwIDAQAB'
 $Script:SmOrganization = 'UWXspnCCJN4sfYlNfqps'
 $Script:SmAppId        = 'default'
@@ -420,13 +291,9 @@ function Get-SmRsaPublicKey {
     $expInt = Read-Asn1Der $rsaKey.Value $modInt.Offset
 
     $modBytes = $modInt.Value
-    if ($modBytes.Length -gt 1 -and $modBytes[0] -eq 0) {
-        $modBytes = $modBytes[1..($modBytes.Length - 1)]
-    }
+    if ($modBytes.Length -gt 1 -and $modBytes[0] -eq 0) { $modBytes = $modBytes[1..($modBytes.Length - 1)] }
     $expBytes = $expInt.Value
-    if ($expBytes.Length -gt 1 -and $expBytes[0] -eq 0) {
-        $expBytes = $expBytes[1..($expBytes.Length - 1)]
-    }
+    if ($expBytes.Length -gt 1 -and $expBytes[0] -eq 0) { $expBytes = $expBytes[1..($expBytes.Length - 1)] }
 
     $params = New-Object System.Security.Cryptography.RSAParameters
     $params.Modulus  = $modBytes
@@ -452,9 +319,11 @@ function ConvertTo-SmDesEncrypted([string]$plainText, [string]$key) {
     [Array]::Copy($data, $padded, $data.Length)
     $des = Get-SmDesCipher -key $key
     try {
-        $enc    = $des.CreateEncryptor()
-        $cipher = $enc.TransformFinalBlock($padded, 0, $padded.Length)
-        return [Convert]::ToBase64String($cipher)
+        $enc = $des.CreateEncryptor()
+        try {
+            $cipher = $enc.TransformFinalBlock($padded, 0, $padded.Length)
+            return [Convert]::ToBase64String($cipher)
+        } finally { $enc.Dispose() }
     } finally { $des.Dispose() }
 }
 
@@ -495,11 +364,13 @@ function Get-SmGzipBytes([hashtable]$obj) {
     $json  = $obj | ConvertTo-Json -Compress -Depth 10
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
     $ms    = New-Object System.IO.MemoryStream
-    $gzip  = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionLevel]::Optimal, $true)
-    try { $gzip.Write($bytes, 0, $bytes.Length) } finally { $gzip.Dispose() }
-    $gzipBytes = $ms.ToArray()
-    if ($gzipBytes.Length -gt 9) { $gzipBytes[9] = 0x00 }
-    return $gzipBytes
+    try {
+        $gzip = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+        try { $gzip.Write($bytes, 0, $bytes.Length) } finally { $gzip.Dispose() }
+        $gzipBytes = $ms.ToArray()
+        if ($gzipBytes.Length -gt 9) { $gzipBytes[9] = 0x00 }
+        return $gzipBytes
+    } finally { $ms.Dispose() }
 }
 
 function Get-SmAesCbcHex([byte[]]$data, [string]$keyText) {
@@ -513,14 +384,16 @@ function Get-SmAesCbcHex([byte[]]$data, [string]$keyText) {
     $padded = New-Object byte[] ($data.Length + $padLen)
     [Array]::Copy($data, $padded, $data.Length)
     try {
-        $enc    = $aes.CreateEncryptor()
-        $cipher = $enc.TransformFinalBlock($padded, 0, $padded.Length)
-        return ConvertTo-HexString $cipher
+        $enc = $aes.CreateEncryptor()
+        try {
+            $cipher = $enc.TransformFinalBlock($padded, 0, $padded.Length)
+            return ConvertTo-HexString $cipher
+        } finally { $enc.Dispose() }
     } finally { $aes.Dispose() }
 }
 
 function Get-Smid {
-    $t    = [DateTime]::Now
+    $t    = Get-BeijingNow
     $time = '{0}{1:D2}{2:D2}{3:D2}{4:D2}{5:D2}' -f $t.Year, $t.Month, $t.Day, $t.Hour, $t.Minute, $t.Second
     $uid  = [Guid]::NewGuid().ToString()
     $v    = $time + (Get-Md5Hex -Text $uid) + '00'
@@ -536,8 +409,7 @@ function Get-SklandDeviceId {
 
         $rsa = Get-SmRsaPublicKey
         try {
-            $epBytes = $rsa.Encrypt($uidBytes, [bool]$false)
-            $ep      = [Convert]::ToBase64String($epBytes)
+            $ep = [Convert]::ToBase64String($rsa.Encrypt($uidBytes, [bool]$false))
         } finally { $rsa.Dispose() }
 
         $now = [long](([DateTime]::UtcNow - [datetime]'1970-01-01T00:00:00Z').TotalMilliseconds)
@@ -561,15 +433,14 @@ function Get-SklandDeviceId {
         $desTarget['smid']         = Get-Smid
         $desTarget['subVersion']   = '1.0.0'
         $desTarget['time']         = 0
-
-        $desTarget['tn'] = Get-Md5Hex -Text (Get-SmTn -obj $desTarget)
+        $desTarget['tn']           = Get-Md5Hex -Text (Get-SmTn -obj $desTarget)
 
         $obfuscated   = ConvertTo-SmObfuscated -obj $desTarget
         $gzipBytes    = Get-SmGzipBytes -obj $obfuscated
         $gzipB64Bytes = [System.Text.Encoding]::ASCII.GetBytes([Convert]::ToBase64String($gzipBytes))
         $encryptedHex = Get-SmAesCbcHex -data $gzipB64Bytes -keyText $priId
 
-        $body = @{
+        $body = ([ordered]@{
             appId        = 'default'
             compress     = 2
             data         = $encryptedHex
@@ -577,81 +448,83 @@ function Get-SklandDeviceId {
             ep           = $ep
             organization = $Script:SmOrganization
             os           = 'web'
-        } | ConvertTo-Json -Compress -Depth 3
+        }) | ConvertTo-Json -Compress -Depth 3
 
-        $resp = Invoke-RestMethod -Uri $Script:SmDeviceUrl -Method POST -Body $body -ContentType 'application/json' -TimeoutSec 30
+        Write-Log "POST $($Script:SmDeviceUrl)" 'REQUEST'
+        $webResp = Invoke-WebRequest -Uri $Script:SmDeviceUrl -Method POST -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        $parsed  = ConvertFrom-SklandResponse -Response $webResp
+        $resp    = $parsed.Json
+        $lvl     = if ($resp.code -eq 1100) { 'OK' } else { 'WARN' }
+        Show-ApiResponse -UrlOrPath $Script:SmDeviceUrl -StatusCode ([int]$webResp.StatusCode) -ApiCode $resp.code -Content $parsed.Text -Level $lvl -MaxBodyLength 600
         if ($resp.code -ne 1100) {
-            Write-Log ("[DID] 数美服务端返回异常: code={0}, message={1}" -f $resp.code, $resp.message) 'WARN'
+            Write-Log "DID: Shumei error code=$($resp.code), msg=$($resp.message)" 'WARN'
             return $null
         }
         return 'B' + $resp.detail.deviceId
     } catch {
-        Write-Log ("[DID] 生成异常: {0}" -f $_.Exception.Message) 'WARN'
+        Write-Log "DID: generation failed: $($_.Exception.Message)" 'WARN'
         return $null
     }
 }
 
-function ConvertFrom-SklandResponse {
-    param($Response)
-    if ($Response.Content -is [byte[]]) {
-        $text = [System.Text.Encoding]::UTF8.GetString($Response.Content)
-    } else {
-        $bytes = [System.Text.Encoding]::GetEncoding('iso-8859-1').GetBytes([string]$Response.Content)
-        $text  = [System.Text.Encoding]::UTF8.GetString($bytes)
-    }
-    try { return ($text | ConvertFrom-Json) }
-    catch {
-        $preview = $text.Substring(0, [Math]::Min(200, $text.Length))
-        Write-Log ('响应非 JSON: ' + $preview) 'ERROR'
+# ---------------------------------------------------------------------
+# Auth Flow
+# ---------------------------------------------------------------------
+function Get-TokenByPhonePassword {
+    param([string]$PhoneNumber, [string]$PasswordText)
+    $body    = ([ordered]@{ phone = $PhoneNumber; password = $PasswordText }) | ConvertTo-Json -Compress
+    $headers = @{ 'x-devicetype'='1'; 'x-osver'='15'; 'x-devicemodel'='ABR-AL80'; 'x-deviceid'='57aa906fdeb4b32b00798813ce40499c' }
+    $url     = $Script:AsBase + '/user/auth/v1/token_by_phone_password'
+
+    Write-Log "POST $url" 'REQUEST'
+    try {
+        $resp   = Invoke-WebRequest -Uri $url -Method POST -Headers $headers -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json' -UserAgent $Script:UaMobile -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30 -ErrorAction Stop
+        $parsed = ConvertFrom-SklandResponse -Response $resp
+        Write-SklandApiResult -Response $resp -Json $parsed.Json -RawText $parsed.Text -Path '/user/auth/v1/token_by_phone_password'
+        if ($parsed.Json.status -ne 0) { throw "Login failed: $($parsed.Json.msg)" }
+        return $parsed.Json.data.token
+    } catch {
+        $errInfo = Read-HttpErrorResponse -Exception $_.Exception
+        if ($errInfo.StatusCode -gt 0) {
+            $apiCode = if ($errInfo.Json -and $null -ne $errInfo.Json.status) { [int]$errInfo.Json.status } else { $null }
+            Show-ApiResponse -UrlOrPath $url -StatusCode $errInfo.StatusCode -ApiCode $apiCode -Content $errInfo.Body -Level 'ERROR' -MaxBodyLength 600
+            if ($errInfo.Json -and $errInfo.Json.msg) { throw "Login failed: $($errInfo.Json.msg)" }
+        }
         throw
     }
 }
 
-# 登录
-function Get-TokenByPhonePassword {
-    param([string]$PhoneNumber, [string]$PasswordText)
-    $body = '{"phone":"' + $PhoneNumber + '","password":"' + $PasswordText + '"}'
-    $headers = @{ 'x-devicetype'='1'; 'x-osver'='15'; 'x-devicemodel'='ABR-AL80'; 'x-deviceid'='57aa906fdeb4b32b00798813ce40499c' }
-    $url = $Script:AsBase + '/user/auth/v1/token_by_phone_password'
-
-    Write-Log ('POST ' + $url) 'REQUEST'
-    $resp = Invoke-WebRequest -Uri $url -Method POST -Headers $headers -Body $body -ContentType 'application/json' -UserAgent $Script:UaMobile -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30
-    $json = ConvertFrom-SklandResponse -Response $resp
-    Write-ApiResult -Response $resp -Json $json -Desc '/user/auth/v1/token_by_phone_password' -Quiet
-    if ($json.status -ne 0) { throw ('登录失败: ' + $json.msg) }
-    return $json.data.token
-}
-
 function Get-BasicInfo {
     param([string]$Token)
-    $url = $Script:AsBase + '/user/info/v1/basic?token=' + [System.Uri]::EscapeDataString($Token)
+    $url     = $Script:AsBase + '/user/info/v1/basic?token=' + [System.Uri]::EscapeDataString($Token)
+    $safeUrl = $Script:AsBase + '/user/info/v1/basic?token=' + (Format-MaskedSecret -Text $Token)
     $headers = @{ 'x-devicetype'='1'; 'x-osver'='15'; 'x-devicemodel'='ABR-AL80'; 'x-deviceid'='57aa906fdeb4b32b00798813ce40499c' }
 
-    Write-Log ('GET ' + $url) 'REQUEST'
-    $resp = Invoke-WebRequest -Uri $url -Method GET -Headers $headers -UserAgent $Script:UaMobile -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30
-    $json = ConvertFrom-SklandResponse -Response $resp
-    Write-ApiResult -Response $resp -Json $json -Desc '/user/info/v1/basic' -Quiet
-    if ($json.status -ne 0) { throw ('basic 失败: ' + $json.msg) }
-    return $json.data
+    Write-Log "GET $safeUrl" 'REQUEST'
+    $resp   = Invoke-WebRequest -Uri $url -Method GET -Headers $headers -UserAgent $Script:UaMobile -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30 -ErrorAction Stop
+    $parsed = ConvertFrom-SklandResponse -Response $resp
+    Write-SklandApiResult -Response $resp -Json $parsed.Json -RawText $parsed.Text -Path '/user/info/v1/basic'
+    if ($parsed.Json.status -ne 0) { throw "Basic info failed: $($parsed.Json.msg)" }
+    return $parsed.Json.data
 }
 
 function Invoke-OAuthGrant {
     param([string]$Token)
-    $body = '{"token":"' + $Token + '","appCode":"' + $Script:AppCode + '","type":0}'
+    $body    = ([ordered]@{ token = $Token; appCode = $Script:AppCode; type = 0 }) | ConvertTo-Json -Compress
     $headers = @{ 'x-devicetype'='1'; 'x-osver'='15'; 'x-devicemodel'='ABR-AL80'; 'x-deviceid'='57aa906fdeb4b32b00798813ce40499c' }
-    $url = $Script:AsBase + '/user/oauth2/v2/grant'
+    $url     = $Script:AsBase + '/user/oauth2/v2/grant'
 
-    Write-Log ('POST ' + $url) 'REQUEST'
-    $resp = Invoke-WebRequest -Uri $url -Method POST -Headers $headers -Body $body -ContentType 'application/json' -UserAgent $Script:UaMobile -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30
-    $json = ConvertFrom-SklandResponse -Response $resp
-    Write-ApiResult -Response $resp -Json $json -Desc '/user/oauth2/v2/grant' -Quiet
-    if ($json.status -ne 0) { throw ('grant 失败: ' + $json.msg) }
-    return $json.data
+    Write-Log "POST $url" 'REQUEST'
+    $resp   = Invoke-WebRequest -Uri $url -Method POST -Headers $headers -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json' -UserAgent $Script:UaMobile -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30 -ErrorAction Stop
+    $parsed = ConvertFrom-SklandResponse -Response $resp
+    Write-SklandApiResult -Response $resp -Json $parsed.Json -RawText $parsed.Text -Path '/user/oauth2/v2/grant'
+    if ($parsed.Json.status -ne 0) { throw "OAuth grant failed: $($parsed.Json.msg)" }
+    return $parsed.Json.data
 }
 
 function Invoke-GenerateCredByCode {
     param([string]$Code)
-    $body = '{"kind":1,"code":"' + $Code + '"}'
+    $body    = ([ordered]@{ kind = 1; code = $Code }) | ConvertTo-Json -Compress
     $headers = @{
         'dId'              = $Script:Did
         'User-Agent'       = $Script:UaSkland
@@ -659,24 +532,26 @@ function Invoke-GenerateCredByCode {
     }
     $url = $Script:ZonaiBase + '/web/v1/user/auth/generate_cred_by_code'
 
-    Write-Log ('POST ' + $url) 'REQUEST'
+    Write-Log "POST $url" 'REQUEST'
     try {
-        $resp = Invoke-WebRequest -Uri $url -Method POST -Headers $headers -Body $body -ContentType 'application/json; charset=UTF-8' -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30
-        $json = ConvertFrom-SklandResponse -Response $resp
-        Write-ApiResult -Response $resp -Json $json -Desc '/web/v1/user/auth/generate_cred_by_code' -Quiet
-        if ($json.code -ne 0) { throw ('generate_cred 失败: ' + $json.message) }
-        return $json.data
+        $resp   = Invoke-WebRequest -Uri $url -Method POST -Headers $headers -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=UTF-8' -UseBasicParsing -WebSession $Script:WebSession -TimeoutSec 30 -ErrorAction Stop
+        $parsed = ConvertFrom-SklandResponse -Response $resp
+        Write-SklandApiResult -Response $resp -Json $parsed.Json -RawText $parsed.Text -Path '/web/v1/user/auth/generate_cred_by_code'
+        if ($parsed.Json.code -ne 0) { throw "Cred exchange failed: $($parsed.Json.message)" }
+        return $parsed.Json.data
     } catch {
         $errInfo = Read-HttpErrorResponse -Exception $_.Exception
         if ($errInfo.StatusCode -gt 0) {
-            Write-Log ('/web/v1/user/auth/generate_cred_by_code -> HTTP ' + $errInfo.StatusCode) 'ERROR'
-            if (-not [string]::IsNullOrWhiteSpace($errInfo.Body)) { Write-Host $errInfo.Body }
+            $apiCode = if ($errInfo.Json -and $null -ne $errInfo.Json.code) { [int]$errInfo.Json.code } else { $null }
+            Show-ApiResponse -UrlOrPath $url -StatusCode $errInfo.StatusCode -ApiCode $apiCode -Content $errInfo.Body -Level 'ERROR' -MaxBodyLength 600
         }
         throw
     }
 }
 
-# 签名请求函数（支持 -Silent 批量静默，失败时自动补全请求与简洁响应输出）
+# ---------------------------------------------------------------------
+# Signed API Client
+# ---------------------------------------------------------------------
 function Invoke-SklandSignedApi {
     param(
         [Parameter(Mandatory = $true)][string]$Method,
@@ -685,30 +560,25 @@ function Invoke-SklandSignedApi {
         [AllowNull()][AllowEmptyString()][string]$Body = $null,
         [string]$ContentType = 'application/json; charset=UTF-8',
         [hashtable]$ExtraHeaders = $null,
-        [string]$Description = '',
-        [switch]$Quiet,
+        [string]$ExtraInfo = '',
         [switch]$Silent
     )
     if ($Method -eq 'GET') {
-        if ($null -eq $Query)          { $url = $Script:ZonaiBase + $Path;                 $bodyForSign = '' }
-        elseif ([string]$Query -eq '') { $url = $Script:ZonaiBase + $Path + '?';           $bodyForSign = '' }
-        else                           { $url = $Script:ZonaiBase + $Path + '?' + $Query;  $bodyForSign = [string]$Query }
+        if ($null -eq $Query)          { $url = $Script:ZonaiBase + $Path;                $bodyForSign = '' }
+        elseif ([string]$Query -eq '') { $url = $Script:ZonaiBase + $Path + '?';          $bodyForSign = '' }
+        else                           { $url = $Script:ZonaiBase + $Path + '?' + $Query; $bodyForSign = [string]$Query }
     } else {
         $url = $Script:ZonaiBase + $Path
         $bodyForSign = if ($null -eq $Body) { '' } else { $Body }
     }
 
-    $reqLine  = $Method + ' ' + $url
-    $descText = if ($Description) { $Path + ' ' + $Description } else { $Path }
+    $reqLine = "$Method $url"
+    if (-not $Silent) { Write-Log $reqLine 'REQUEST' }
 
-    if (-not $Silent) {
-        Write-Log $reqLine 'REQUEST'
-    }
-
-    $ts = [string]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 2)
-    $hJson = '{"platform":"' + $Script:Platform + '","timestamp":"' + $ts + '","dId":"' + $Script:Did + '","vName":"' + $Script:HmacVName + '"}'
+    $ts      = [string]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 2)
+    $hJson   = '{"platform":"' + $Script:Platform + '","timestamp":"' + $ts + '","dId":"' + $Script:Did + '","vName":"' + $Script:HmacVName + '"}'
     $payload = $Path + $bodyForSign + $ts + $hJson
-    $sign = Get-SklandSign -SignToken $Script:SignToken -Payload $payload
+    $sign    = Get-SklandSign -SignToken $Script:SignToken -Payload $payload
 
     $headers = @{
         'cred'             = $Script:Cred
@@ -720,18 +590,18 @@ function Invoke-SklandSignedApi {
         'User-Agent'       = $Script:UaSkland
         'X-Requested-With' = 'com.hypergryph.skland'
     }
-
     if ($ExtraHeaders) {
         foreach ($k in $ExtraHeaders.Keys) { $headers[$k] = $ExtraHeaders[$k] }
     }
 
-    $params = @{ 
+    $params = @{
         Uri             = $url
         Method          = $Method
         Headers         = $headers
         UseBasicParsing = $true
         WebSession      = $Script:WebSession
-        TimeoutSec      = 30 
+        TimeoutSec      = 30
+        ErrorAction     = 'Stop'
     }
     if ($Method -ne 'GET') {
         $params['Body'] = [System.Text.Encoding]::UTF8.GetBytes($bodyForSign)
@@ -739,32 +609,28 @@ function Invoke-SklandSignedApi {
     }
 
     try {
-        $resp = Invoke-WebRequest @params
-        $json = ConvertFrom-SklandResponse -Response $resp
+        $resp    = Invoke-WebRequest @params
+        $parsed  = ConvertFrom-SklandResponse -Response $resp
+        $json    = $parsed.Json
         $apiCode = if ($null -ne $json.code) { [int]$json.code } else { 0 }
 
         if ($Silent -and $apiCode -ne 0) {
             Write-Log $reqLine 'REQUEST'
-            Write-ApiResult -Response $resp -Json $json -Desc $descText
+            Write-SklandApiResult -Response $resp -Json $json -RawText $parsed.Text -Path $Path -ExtraInfo $ExtraInfo
         } elseif (-not $Silent) {
-            Write-ApiResult -Response $resp -Json $json -Desc $descText -Quiet:$Quiet
+            Write-SklandApiResult -Response $resp -Json $json -RawText $parsed.Text -Path $Path -ExtraInfo $ExtraInfo
         }
         return $json
     } catch {
-        if ($Silent) {
-            Write-Log $reqLine 'REQUEST'
-        }
-        $errInfo  = Read-HttpErrorResponse -Exception $_.Exception
-        $apiCode  = if ($errInfo.Json -and $null -ne $errInfo.Json.code) { [int]$errInfo.Json.code } else { $null }
-        $codeText = if ($null -ne $apiCode) { $apiCode } else { 'N/A' }
-        $level    = if ($apiCode -eq 10001) { 'WARN' } else { 'ERROR' }
+        if ($Silent) { Write-Log $reqLine 'REQUEST' }
+        $errInfo = Read-HttpErrorResponse -Exception $_.Exception
+        $apiCode = if ($errInfo.Json -and $null -ne $errInfo.Json.code) { [int]$errInfo.Json.code } else { $null }
+        $level   = if ($apiCode -eq 10001) { 'WARN' } else { 'ERROR' }
 
-        Write-Log ($descText + ' -> HTTP ' + $errInfo.StatusCode + ' | API Code: ' + $codeText) $level
-        if (-not [string]::IsNullOrWhiteSpace($errInfo.Body)) {
-            $bodyPreview = if ($errInfo.Body.Length -gt 600) { $errInfo.Body.Substring(0, 600) + '...' } else { $errInfo.Body }
-            Write-Host $bodyPreview
+        if ($errInfo.StatusCode -gt 0) {
+            Show-ApiResponse -UrlOrPath $Path -StatusCode $errInfo.StatusCode -ApiCode $apiCode -Content $errInfo.Body -ExtraInfo $ExtraInfo -Level $level -MaxBodyLength 600
         } else {
-            Write-Host $_.Exception.Message
+            Write-Log "$Path -> $($_.Exception.Message)" 'ERROR'
         }
 
         $ex = New-Object System.Exception ($_.Exception.Message)
@@ -775,36 +641,42 @@ function Invoke-SklandSignedApi {
     }
 }
 
-# 业务接口
+# ---------------------------------------------------------------------
+# Business Endpoints
+# ---------------------------------------------------------------------
 function Get-SklandUserConfig {
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/user/config' -Query $null -Description 'user config' -Quiet
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/user/config' -Query $null
 }
 
 function Get-SklandGameCateMap {
     $map = @{}
     try {
-        $resp = Invoke-SklandSignedApi -Method GET -Path '/api/v1/game' -Query $null -Description 'game list' -Quiet
+        $resp = Invoke-SklandSignedApi -Method GET -Path '/api/v1/game' -Query $null
         foreach ($entry in @($resp.data.list)) {
             $gid = [int]$entry.game.gameId
-            $cates = @($entry.cates)
-            $rec = $cates | Where-Object { $_.name -eq '推荐' } | Select-Object -First 1
+            $rec = @($entry.cates) | Where-Object { $_.name -eq '推荐' } | Select-Object -First 1
             if ($rec) { $map[$gid] = [int]$rec.id }
         }
     } catch {
-        Write-Log ('[板区] 获取 cate 映射失败: ' + $_.Exception.Message) 'WARN'
+        Write-Log "Boards: failed to fetch cate map: $($_.Exception.Message)" 'WARN'
     }
     return $map
 }
 
 function Get-SklandBindings {
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/game/player/binding' -Query '' -Description 'bindings' -Quiet
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/game/player/binding' -Query ''
 }
 
 function Invoke-EndfieldGameCheckin {
     param([string]$Uid, [string]$RoleId, [string]$ServerId)
-    $body = '{"uid": "' + $Uid + '","gameId": 3,"roleId": "' + $RoleId + '","serverId": "' + $ServerId + '"}'
+    $body = ([ordered]@{
+        uid      = $Uid
+        gameId   = 3
+        roleId   = $RoleId
+        serverId = $ServerId
+    }) | ConvertTo-Json -Compress
     try {
-        $resp = Invoke-SklandSignedApi -Method POST -Path '/api/v1/game/endfield/attendance' -Body $body -Description 'attendance'
+        $resp = Invoke-SklandSignedApi -Method POST -Path '/api/v1/game/endfield/attendance' -Body $body
         return @{ Status='OK'; Code=$resp.code; Message=$resp.message; Data=$resp.data; Already=($resp.code -eq 10001) }
     } catch {
         $statusCode = if ($_.Exception.Data['StatusCode']) { [int]$_.Exception.Data['StatusCode'] } else { 0 }
@@ -820,14 +692,14 @@ function Invoke-EndfieldGameCheckin {
 }
 
 function Get-SklandScoreIsCheckin {
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/score/ischeckin' -Query $null -Description 'ischeckin' -Quiet
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/score/ischeckin' -Query $null
 }
 
 function Invoke-SklandScoreCheckin {
     param([int]$GameId)
-    $body = '{"gameId":' + $GameId + '}'
+    $body = ([ordered]@{ gameId = $GameId }) | ConvertTo-Json -Compress
     try {
-        $resp = Invoke-SklandSignedApi -Method POST -Path '/api/v1/score/checkin' -Body $body -Description ('gameId=' + $GameId)
+        $resp = Invoke-SklandSignedApi -Method POST -Path '/api/v1/score/checkin' -Body $body -ExtraInfo "gameId=$GameId"
         return @{ Status='OK'; Code=$resp.code; Message=$resp.message; Already=($resp.code -eq 10001) }
     } catch {
         $statusCode = if ($_.Exception.Data['StatusCode']) { [int]$_.Exception.Data['StatusCode'] } else { 0 }
@@ -844,9 +716,9 @@ function Invoke-SklandScoreCheckin {
 
 function Invoke-SklandScoreShare {
     param([int]$GameId)
-    $body = '{"gameId":' + $GameId + '}'
+    $body = ([ordered]@{ gameId = $GameId }) | ConvertTo-Json -Compress
     try {
-        $resp = Invoke-SklandSignedApi -Method POST -Path '/api/v1/score/share' -Body $body -Description ('gameId=' + $GameId)
+        $resp = Invoke-SklandSignedApi -Method POST -Path '/api/v1/score/share' -Body $body -ExtraInfo "gameId=$GameId"
         return @{ Status='OK'; Code=$resp.code; Message=$resp.message }
     } catch {
         $statusCode = if ($_.Exception.Data['StatusCode']) { [int]$_.Exception.Data['StatusCode'] } else { 0 }
@@ -855,12 +727,12 @@ function Invoke-SklandScoreShare {
 }
 
 function Get-SklandScoreTasks {
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/score/tasks' -Query '' -Description 'score tasks' -Quiet
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/score/tasks' -Query ''
 }
 
 function Get-SklandDailyTask {
     param([int]$GameId, [switch]$Silent)
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/score/daily-task' -Query ('gameId=' + $GameId) -Description ('daily-task gameId=' + $GameId) -Quiet -Silent:$Silent
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/score/daily-task' -Query "gameId=$GameId" -ExtraInfo "gameId=$GameId" -Silent:$Silent
 }
 
 function Get-TaskDefByName {
@@ -878,103 +750,97 @@ function Get-TaskCountById {
 function Get-SklandRecommendItems {
     param([int]$GameId, [int]$CateId, [int]$PageSize = 20)
     $listId = [guid]::NewGuid().ToString()
-    $query = 'gameId=' + $GameId + '&cateId=' + $CateId + '&sortType=1&pageToken=&pageSize=' + $PageSize + '&list_id=' + $listId
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/rec/index' -Query $query -Description ('gameId=' + $GameId + ' cateId=' + $CateId) -Quiet -Silent
+    $query  = "gameId=$GameId&cateId=$CateId&sortType=1&pageToken=&pageSize=$PageSize&list_id=$listId"
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/rec/index' -Query $query -ExtraInfo "gameId=$GameId cateId=$CateId" -Silent
 }
 
 function Invoke-SklandGetItemDetail {
     param([string]$ItemId)
-    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/item' -Query ('id=' + $ItemId + '&teenager=0') -Description ('item=' + $ItemId) -Silent
+    return Invoke-SklandSignedApi -Method GET -Path '/api/v1/item' -Query "id=$ItemId&teenager=0" -ExtraInfo "item=$ItemId" -Silent
 }
 
 function Invoke-SklandLikeItem {
     param([string]$ItemId)
-    return Invoke-SklandSignedApi -Method POST -Path '/api/v1/action/item/like' -Body ('{"itemId":"' + $ItemId + '"}') -Description ('item=' + $ItemId) -Silent
+    $body = ([ordered]@{ itemId = $ItemId }) | ConvertTo-Json -Compress
+    return Invoke-SklandSignedApi -Method POST -Path '/api/v1/action/item/like' -Body $body -ExtraInfo "item=$ItemId" -Silent
 }
 
 function Invoke-SklandCancelLikeItem {
     param([string]$ItemId)
-    return Invoke-SklandSignedApi -Method POST -Path '/api/v1/action/item/cancel-like' -Body ('{"itemId":"' + $ItemId + '"}') -Description ('item=' + $ItemId) -Silent
+    $body = ([ordered]@{ itemId = $ItemId }) | ConvertTo-Json -Compress
+    return Invoke-SklandSignedApi -Method POST -Path '/api/v1/action/item/cancel-like' -Body $body -ExtraInfo "item=$ItemId" -Silent
 }
 
-# 主流程
+# ---------------------------------------------------------------------
+# Main Flow
+# ---------------------------------------------------------------------
 function Invoke-MainFlow {
-    Write-Log '=== 森空岛每日任务开始 ===' 'INFO'
+    $startTime = [DateTime]::UtcNow
+    Write-ScriptBanner -Title 'Skyland Daily Tasks'
 
     $boardGameIds = @()
     $cateMap      = @{}
     $isCheckinMap = @{}
     $roleInfoMap  = @{}
     $boardResults = @{}
+    $hasError     = $false
 
-    # 1. 凭据
-    Write-Log ('读取凭据文件 ' + $Script:StoreFile) 'INFO'
-    $store = Read-CredentialStore -Path $Script:StoreFile
-    try {
-        $creds = Get-SklandCredentials -Path $Script:StoreFile -Store $store -PhoneOverride $Phone -PasswordOverride $Password
-    } catch {
-        Write-Log ('[凭据] ' + $_.Exception.Message) 'ERROR'
-        throw
-    }
-    Write-Log ('[凭据] phone=' + (Format-MaskedPhone -PhoneNumber $creds.Phone)) 'OK'
+    # 1. Credentials & Cache
+    $store = Read-JsonStore -Path $Script:StoreFile
+    $creds = Get-SklandCredentials -Path $Script:StoreFile -Store $store -PhoneOverride $Phone -PasswordOverride $Password
+    Write-Log ("Creds: account " + (Format-MaskedPhone -PhoneNumber $creds.Phone)) 'OK'
+
+    $today          = Get-BeijingDateString
+    $checkinRewards = Prune-DailyCacheHashtable -Cache $store['checkinRewards'] -Today $today
+
+    # 2. Shumei DID
     Write-Host ''
-
-    $today = (Get-Date).ToString('yyyy-MM-dd')
-    $checkinRewards = ConvertTo-CheckinRewardsHashtable -Rewards $store['checkinRewards']
-
-    # 2. 动态生成数美 Web 设备 ID
-    Write-Log '[DID] 正在向数美请求动态 Web 设备 ID...' 'INFO'
+    Write-Log 'DID: requesting Shumei device ID...' 'INFO'
     $Script:Did = Get-SklandDeviceId
-    if (-not $Script:Did) {
-        throw '生成设备指纹失败，请检查网络连接！'
-    }
-    Write-Log ('[DID] 生成成功: ' + $Script:Did) 'OK'
-    Write-Host ''
+    if (-not $Script:Did) { throw 'Failed to generate Shumei device ID.' }
+    Write-Log ('DID: ready (' + (Format-MaskedSecret -Text $Script:Did -PrefixLen 8 -SuffixLen 6) + ')') 'OK'
 
-    # 3. 登录
-    Write-Log '[登录 1/4] 手机号密码换 token' 'INFO'
+    # 3. 4-Step Auth
+    Write-Host ''
+    Write-Log 'Auth 1/4: phone/password -> token' 'INFO'
     try {
         $loginToken = Get-TokenByPhonePassword -PhoneNumber $creds.Phone -PasswordText $creds.Password
     } catch {
         if (Test-CredentialErrorMessage -Message $_.Exception.Message) {
             $store.Remove('password')
-            Save-CredentialStore -Path $Script:StoreFile -Store $store
-            Write-Log '[凭据] 登录被拒，已清除 password' 'WARN'
+            $null = Save-JsonStore -Path $Script:StoreFile -Store $store -PriorityKeys @('phone', 'password', 'checkinRewards')
+            Write-Log 'Creds: auth rejected, cleared stored password.' 'WARN'
         }
         throw
     }
-    Write-Log ('[登录 1/4] token=' + $loginToken.Substring(0, [Math]::Min(8, $loginToken.Length)) + '...') 'OK'
-    Write-Host ''
+    Write-Log ('Auth 1/4: token=' + (Format-MaskedSecret -Text $loginToken)) 'OK'
 
-    Write-Log '[登录 2/4] 验证用户信息' 'INFO'
+    Write-Log 'Auth 2/4: verify basic info' 'INFO'
     $basic = Get-BasicInfo -Token $loginToken
-    Write-Log ('[登录 2/4] hgId=' + [string]$basic.hgId) 'OK'
-    Write-Host ''
+    Write-Log "Auth 2/4: hgId=$($basic.hgId)" 'OK'
 
-    Write-Log '[登录 3/4] oauth grant 换 code' 'INFO'
+    Write-Log 'Auth 3/4: OAuth grant -> code' 'INFO'
     $grant = Invoke-OAuthGrant -Token $loginToken
-    Write-Log ('[登录 3/4] uid=' + $grant.uid) 'OK'
-    Write-Host ''
+    Write-Log "Auth 3/4: uid=$($grant.uid)" 'OK'
 
-    Write-Log '[登录 4/4] code 换 cred + signToken (Web 协议)' 'INFO'
+    Write-Log 'Auth 4/4: exchange code -> cred + signToken' 'INFO'
     $credInfo = Invoke-GenerateCredByCode -Code $grant.code
-    $Script:Cred = $credInfo.cred
+    $Script:Cred      = $credInfo.cred
     $Script:SignToken = $credInfo.token
-    Write-Log ('[登录 4/4] cred=' + $Script:Cred + ' userId=' + $credInfo.userId + ' signToken=' + $Script:SignToken.Substring(0, [Math]::Min(8, $Script:SignToken.Length)) + '...') 'OK'
-    Write-Host ''
+    Write-Log ("Auth 4/4: userId=$($credInfo.userId) cred=" + (Format-MaskedSecret -Text $Script:Cred) + ' signToken=' + (Format-MaskedSecret -Text $Script:SignToken)) 'OK'
 
-    # 4. 角色绑定
-    Write-Log '[绑定] 查询游戏角色' 'INFO'
+    # 4. Bindings
+    Write-Host ''
+    Write-Log 'Bind: querying game bindings...' 'INFO'
     $bindingResp = Get-SklandBindings
-    $appCodeMap = Get-SklandAppCodeToGameId
+    $appCodeMap  = Get-SklandAppCodeToGameId
     foreach ($entry in @($bindingResp.data.list)) {
         $ac = [string]$entry.appCode
         if (-not $appCodeMap.ContainsKey($ac)) { continue }
         $gid = [int]$appCodeMap[$ac]
         $b0 = @($entry.bindingList) | Select-Object -First 1
-        if ($null -eq $b0) { continue }
+        if ($null -eq $b0 -or $null -eq $b0.defaultRole) { continue }
         $dr = $b0.defaultRole
-        if ($null -eq $dr) { continue }
         $roleInfoMap[$gid] = @{
             Nickname = [string]$dr.nickname
             RoleId   = [string]$dr.roleId
@@ -984,79 +850,67 @@ function Invoke-MainFlow {
     }
     foreach ($gid in $roleInfoMap.Keys) {
         $r = $roleInfoMap[$gid]
-        Write-Log ('  - ' + (Get-SklandGameName -GameId $gid) + ' (' + $r.Nickname + ', UID:' + $r.RoleId + ')') 'OK'
+        Write-Log ("  - $(Get-SklandGameName -GameId $gid) ($($r.Nickname), UID:$($r.RoleId))") 'OK'
     }
-    Write-Host ''
 
-    # 5. 板区列表
-    Write-Log '[板区] 查询订阅板区列表' 'INFO'
+    # 5. Subscribed Boards & Cates
+    Write-Host ''
+    Write-Log 'Boards: querying subscribed boards...' 'INFO'
     try {
         $userConfig = Get-SklandUserConfig
-        if ($userConfig.code -eq 0 -and $userConfig.data -and $userConfig.data.subscription -and $userConfig.data.subscription.gameIds) {
+        if ($userConfig.code -eq 0 -and $userConfig.data.subscription.gameIds) {
             $boardGameIds = @($userConfig.data.subscription.gameIds | ForEach-Object { [int]$_ })
         }
     } catch {
-        Write-Log ('[板区] 读取失败: ' + $_.Exception.Message) 'WARN'
+        Write-Log "Boards: failed to fetch user config: $($_.Exception.Message)" 'WARN'
     }
     if ($boardGameIds.Count -eq 0) {
-        Write-Log '[板区] 无法读取订阅列表，回退为仅终末地 (gameId=3)' 'WARN'
+        Write-Log 'Boards: fallback to 明日方舟：终末地 (gameId=3)' 'WARN'
         $boardGameIds = @(3)
     }
-    $boardDesc = ($boardGameIds | ForEach-Object { 'gameId=' + $_ + ' (' + (Get-SklandGameName -GameId $_) + ')' }) -join ', '
-    Write-Log ('[板区] 共 ' + $boardGameIds.Count + ' 个: ' + $boardDesc) 'OK'
+    $boardDesc = ($boardGameIds | ForEach-Object { "$($_) ($(Get-SklandGameName -GameId $_))" }) -join ', '
+    Write-Log "Boards: active ($($boardGameIds.Count)): $boardDesc" 'OK'
 
-    # 6. 推荐 cate 映射
-    Write-Log '[板区] 获取各板区推荐 cateId' 'INFO'
     $cateMap = Get-SklandGameCateMap
     foreach ($gid in $boardGameIds) {
-        if ($cateMap.ContainsKey($gid)) {
-            Write-Log ('  - gameId=' + $gid + ' ' + (Get-SklandGameName -GameId $gid) + '  cateId=' + $cateMap[$gid]) 'INFO'
-        } else {
-            Write-Log ('  - gameId=' + $gid + ' ' + (Get-SklandGameName -GameId $gid) + '  未找到推荐 cateId，每日任务将跳过') 'WARN'
+        if (-not $cateMap.ContainsKey($gid)) {
+            Write-Log "Boards: no recommend cateId for gameId=$gid; daily tasks skipped" 'WARN'
         }
     }
-    Write-Host ''
 
-    # 7. 各板区签到状态
-    Write-Log '[登岛检票] 查询各板区今日签到状态' 'INFO'
+    # 6. Check-in Status & Task Definitions
+    Write-Host ''
+    Write-Log 'Checkin: querying board check-in status...' 'INFO'
     try {
         $isCheckin = Get-SklandScoreIsCheckin
         foreach ($row in @($isCheckin.data.list)) {
             $isCheckinMap[[int]$row.gameId] = ([int]$row.checked -eq 1)
         }
-        foreach ($gid in $boardGameIds) {
-            $name = Get-SklandGameName -GameId $gid
-            $checked = if ($isCheckinMap.ContainsKey([int]$gid)) { $isCheckinMap[[int]$gid] } else { $false }
-            $status  = if ($checked) { '已签' } else { '未签' }
-            Write-Log ('  - gameId=' + $gid + ' ' + $name + '  ' + $status) 'INFO'
-        }
     } catch {
-        Write-Log ('[登岛检票] 查询状态失败: ' + $_.Exception.Message) 'WARN'
+        Write-Log "Checkin: status query failed: $($_.Exception.Message)" 'WARN'
     }
-    Write-Host ''
 
-    # 8. 任务定义
     $allTaskDefs = @{}
     try {
         $scoreTasks = Get-SklandScoreTasks
         if ($scoreTasks.code -eq 0) {
             foreach ($entry in @($scoreTasks.data.list)) {
-                $gid = [int]$entry.gameId
-                $allTaskDefs[$gid] = @($entry.tasks)
+                $allTaskDefs[[int]$entry.gameId] = @($entry.tasks)
             }
         }
     } catch {
-        Write-Log ('[任务] 查询任务定义失败: ' + $_.Exception.Message) 'WARN'
+        Write-Log "Tasks: task definitions query failed: $($_.Exception.Message)" 'WARN'
     }
 
-    # 9. 板区循环
+    # 7. Per-Board Loop
     $boardIdx = 0
     foreach ($gid in $boardGameIds) {
         $boardIdx++
         $boardName = Get-SklandGameName -GameId $gid
-        $cateId = if ($cateMap.ContainsKey($gid)) { $cateMap[$gid] } else { $null }
+        $cateId    = if ($cateMap.ContainsKey($gid)) { $cateMap[$gid] } else { $null }
 
-        Write-Log ('[板区 ' + $boardIdx + '/' + $boardGameIds.Count + '] ' + $boardName + ' (gameId=' + $gid + ')') 'INFO'
+        Write-Host ''
+        Write-Log "--- [$boardIdx/$($boardGameIds.Count)] $boardName (gameId=$gid) ---" 'INFO'
 
         $aStatus = 'N/A'
         $bStatus = 'pending'
@@ -1066,93 +920,87 @@ function Invoke-MainFlow {
         $cancelLikeCount = 0
         $browseDone = 'N/A'; $likeDone = 'N/A'; $shareDone = 'N/A'
 
-        # 登岛检票
+        # Board score check-in
         if ($EnableScoreCheckin) {
             $alreadyChecked = $isCheckinMap.ContainsKey([int]$gid) -and $isCheckinMap[[int]$gid]
             if ($alreadyChecked) {
-                Write-Log '  登岛检票       : 今日已签，跳过' 'OK'
-                $bStatus = '今日已签'
+                Write-Log '  Board check-in : already done' 'SKIP'
+                $bStatus = 'already'
             } else {
                 $checkinB = Invoke-SklandScoreCheckin -GameId $gid
-                switch ($checkinB.Status) {
-                    'OK' {
-                        if ($checkinB.Already) {
-                            Write-Log '  登岛检票       : 今日已签' 'OK'
-                            $bStatus = '今日已签'
-                        } else {
-                            Write-Log '  登岛检票       : 成功' 'OK'
-                            $bStatus = '成功'
-                        }
+                if ($checkinB.Status -eq 'OK') {
+                    if ($checkinB.Already) {
+                        Write-Log '  Board check-in : already done' 'SKIP'
+                        $bStatus = 'already'
+                    } else {
+                        Write-Log '  Board check-in : OK' 'OK'
+                        $bStatus = 'OK'
                     }
-                    default {
-                        Write-Log ('  登岛检票       : 失败 code=' + $checkinB.Code + ' msg=' + $checkinB.Message) 'ERROR'
-                        $bStatus = '失败'
-                    }
+                } else {
+                    Write-Log "  Board check-in : FAIL code=$($checkinB.Code) msg=$($checkinB.Message)" 'ERROR'
+                    $bStatus  = 'FAIL'
+                    $hasError = $true
                 }
             }
         } else {
-            Write-Log '  登岛检票       : 已关闭' 'WARN'
-            $bStatus = '已关闭'
+            Write-Log '  Board check-in : disabled' 'SKIP'
+            $bStatus = 'disabled'
         }
 
-        # 每日签到（仅终末地）
+        # Endfield game attendance
         if ($gid -eq 3) {
             if (-not $EnableGameCheckin) {
-                Write-Log '  每日签到       : 已关闭' 'WARN'
-                $aStatus = '已关闭'
+                Write-Log '  Game check-in  : disabled' 'SKIP'
+                $aStatus = 'disabled'
             } elseif (-not $roleInfoMap.ContainsKey(3)) {
-                Write-Log '  每日签到       : 未找到终末地角色绑定，跳过' 'WARN'
-                $aStatus = '无绑定'
+                Write-Log '  Game check-in  : no role bound' 'WARN'
+                $aStatus = 'no binding'
             } else {
                 $r3 = $roleInfoMap[3]
                 $checkinA = Invoke-EndfieldGameCheckin -Uid $r3.Uid -RoleId $r3.RoleId -ServerId $r3.ServerId
-                switch ($checkinA.Status) {
-                    'OK' {
-                        if ($checkinA.Already) {
-                            $cachedAwards = Get-CachedCheckinAward -Rewards $checkinRewards -Today $today -GameId 3
-                            $cachedSuffix = if ($cachedAwards -and $cachedAwards.Count -gt 0) { '（' + ($cachedAwards -join '，') + '）' } else { '' }
-                            Write-Log ('  每日签到       : 今日已签' + $cachedSuffix) 'OK'
-                            $aStatus = '今日已签' + $cachedSuffix
-                        } else {
-                            $awards = @()
-                            if ($checkinA.Data -and $checkinA.Data.awardIds) {
-                                foreach ($a in @($checkinA.Data.awardIds)) {
-                                    $aid = $null
-                                    if ($a -is [string]) { $aid = [string]$a }
-                                    elseif ($null -ne $a.id) { $aid = [string]$a.id }
-                                    if (-not $aid) { continue }
-                                    $info = $null
-                                    if ($checkinA.Data.resourceInfoMap) { $info = $checkinA.Data.resourceInfoMap.$aid }
-                                    if ($info -and $info.name) {
-                                        $awards += (([string]$info.name).Trim() + ' x' + $info.count)
-                                    } else {
-                                        $awards += ('awardId=' + $aid)
-                                    }
+                if ($checkinA.Status -eq 'OK') {
+                    if ($checkinA.Already) {
+                        $cachedAwards = Get-CachedCheckinAward -Rewards $checkinRewards -Today $today -GameId 3
+                        $suffix = if ($cachedAwards.Count -gt 0) { ' (' + ($cachedAwards -join ', ') + ')' } else { '' }
+                        Write-Log "  Game check-in  : already done$suffix" 'SKIP'
+                        $aStatus = "already$suffix"
+                    } else {
+                        $awards = @()
+                        if ($checkinA.Data -and $checkinA.Data.awardIds) {
+                            foreach ($a in @($checkinA.Data.awardIds)) {
+                                $aid = if ($a -is [string]) { [string]$a } elseif ($null -ne $a.id) { [string]$a.id } else { $null }
+                                if (-not $aid) { continue }
+                                $info = if ($checkinA.Data.resourceInfoMap) { $checkinA.Data.resourceInfoMap.$aid } else { $null }
+                                if ($info -and $info.name) {
+                                    $awards += (([string]$info.name).Trim() + ' x' + $info.count)
+                                } else {
+                                    $awards += "awardId=$aid"
                                 }
                             }
-                            $awardSuffix = if ($awards.Count -gt 0) { '（' + ($awards -join '，') + '）' } else { '' }
-                            Write-Log ('  每日签到       : 成功' + $awardSuffix) 'OK'
-                            $aStatus = '成功' + $awardSuffix
-
-                            if (-not $checkinRewards.ContainsKey($today)) { $checkinRewards[$today] = @{} }
-                            $checkinRewards[$today]['3'] = @($awards)
-                            Save-CheckinRewardCache -Path $Script:StoreFile -Store $store -Rewards $checkinRewards -Today $today
                         }
+                        $suffix = if ($awards.Count -gt 0) { ' (' + ($awards -join ', ') + ')' } else { '' }
+                        Write-Log "  Game check-in  : OK$suffix" 'OK'
+                        $aStatus = "OK$suffix"
+
+                        if (-not $checkinRewards.ContainsKey($today) -or $checkinRewards[$today] -isnot [hashtable]) {
+                            $checkinRewards[$today] = @{}
+                        }
+                        $checkinRewards[$today]['3'] = @($awards)
+                        Save-CheckinRewardCache -Path $Script:StoreFile -Store $store -Rewards $checkinRewards -Today $today
                     }
-                    default {
-                        Write-Log ('  每日签到       : 失败 code=' + $checkinA.Code + ' msg=' + $checkinA.Message) 'ERROR'
-                        $aStatus = '失败'
-                    }
+                } else {
+                    Write-Log "  Game check-in  : FAIL code=$($checkinA.Code) msg=$($checkinA.Message)" 'ERROR'
+                    $aStatus  = 'FAIL'
+                    $hasError = $true
                 }
             }
         } else {
-            Write-Log '  每日签到       : 该板区无每日签到，跳过' 'INFO'
-            $aStatus = 'N/A'
+            Write-Log '  Game check-in  : N/A' 'SKIP'
         }
 
-        # 每日任务
+        # Daily Tasks
         if ($null -eq $cateId) {
-            Write-Log '  每日任务       : 缺少推荐 cateId，跳过' 'WARN'
+            Write-Log '  Daily tasks    : skipped (missing cateId)' 'WARN'
         } else {
             $taskDefList = if ($allTaskDefs.ContainsKey($gid)) { $allTaskDefs[$gid] } else { @() }
             $browseDef = Get-TaskDefByName -TaskDefList $taskDefList -Name '浏览内容'
@@ -1160,18 +1008,17 @@ function Invoke-MainFlow {
             $shareDef  = Get-TaskDefByName -TaskDefList $taskDefList -Name '分享'
 
             if (-not $browseDef -and -not $likeDef -and -not $shareDef) {
-                Write-Log '  每日任务       : 该板区无浏览/点赞/分享任务' 'INFO'
+                Write-Log '  Daily tasks    : none for this board' 'INFO'
             } else {
                 try {
-                    $taskBefore = Get-SklandDailyTask -GameId $gid -Silent
+                    $taskBefore = Get-SklandDailyTask -GameId $gid
                     if ($browseDef) { $browseBefore = Get-TaskCountById -TaskResp $taskBefore -TaskId ([int]$browseDef.id) }
                     if ($likeDef)   { $likeBefore   = Get-TaskCountById -TaskResp $taskBefore -TaskId ([int]$likeDef.id) }
                     if ($shareDef)  { $shareBefore  = Get-TaskCountById -TaskResp $taskBefore -TaskId ([int]$shareDef.id) }
                 } catch {
-                    Write-Log ('  每日任务       : 初始进度查询失败 ' + $_.Exception.Message) 'WARN'
+                    Write-Log "  Daily tasks    : initial query failed ($($_.Exception.Message))" 'WARN'
                 }
 
-                # 浏览（单行动态进度，静默请求）
                 if ($EnableBrowse -and $browseDef) {
                     if ($browseBefore -lt [int]$browseDef.maxCount) {
                         $needBrowse = [int]$browseDef.maxCount - $browseBefore
@@ -1180,11 +1027,11 @@ function Invoke-MainFlow {
                             $browseItems = @($rec.data.list) | Select-Object -First $needBrowse
                             $i = 0; $okCount = 0
                             if (-not $Script:CanOverwriteLine) {
-                                Write-Log ('  浏览           : 开始 (需 ' + $needBrowse + ' 篇)') 'INFO'
+                                Write-Log "  Browse         : start ($needBrowse needed)" 'INFO'
                             }
                             foreach ($it in $browseItems) {
                                 $i++; $itemId = [string]$it.item.id
-                                Write-InlineProgress ('[INFO]   浏览           : ' + $i + '/' + $needBrowse + ' (item=' + $itemId + ')')
+                                Write-InlineProgress "[INFO]   Browse         : $i/$needBrowse (item=$itemId)"
                                 try {
                                     $detail = Invoke-SklandGetItemDetail -ItemId $itemId
                                     if ($detail.code -eq 0) { $okCount++ }
@@ -1192,34 +1039,32 @@ function Invoke-MainFlow {
                                 Start-Sleep -Milliseconds $RequestIntervalMs
                             }
                             $lvl = if ($okCount -eq $browseItems.Count) { 'OK' } else { 'WARN' }
-                            Complete-InlineProgress ('  浏览           : 完成 (' + $okCount + '/' + $browseItems.Count + ')') $lvl
+                            Complete-InlineProgress "  Browse         : done ($okCount/$($browseItems.Count))" $lvl
                         } catch {
-                            Write-Log ('  浏览           : 列表查询失败 ' + $_.Exception.Message) 'WARN'
+                            Write-Log "  Browse         : list failed ($($_.Exception.Message))" 'WARN'
                         }
                     } else {
-                        Write-Log '  浏览           : 今日已满，跳过' 'OK'
+                        Write-Log '  Browse         : already maxed' 'SKIP'
                     }
                 }
 
-                # 分享
                 if ($EnableShare -and $shareDef) {
                     if ($shareBefore -lt [int]$shareDef.maxCount) {
                         try {
                             $shareResp = Invoke-SklandScoreShare -GameId $gid
                             if ($shareResp.Status -eq 'OK') {
-                                Write-Log '  分享           : 成功' 'OK'
+                                Write-Log '  Share          : OK' 'OK'
                             } else {
-                                Write-Log '  分享           : 失败' 'WARN'
+                                Write-Log '  Share          : FAIL' 'WARN'
                             }
                         } catch {
-                            Write-Log ('  分享           : 异常 ' + $_.Exception.Message) 'WARN'
+                            Write-Log "  Share          : error ($($_.Exception.Message))" 'WARN'
                         }
                     } else {
-                        Write-Log '  分享           : 今日已满，跳过' 'OK'
+                        Write-Log '  Share          : already maxed' 'SKIP'
                     }
                 }
 
-                # 点赞 + 取消点赞（单行动态进度，静默请求，异常时中断刷新打印详情）
                 if ($EnableLike -and $likeDef) {
                     if ($likeBefore -lt [int]$likeDef.maxCount) {
                         $needLike = [int]$likeDef.maxCount - $likeBefore
@@ -1228,12 +1073,11 @@ function Invoke-MainFlow {
                             $likeCandidates = @($recLike.data.list) | Where-Object { $_.itemRel.like -ne $true } | Select-Object -First $needLike
                             $i = 0; $likeOkCount = 0
                             if (-not $Script:CanOverwriteLine) {
-                                $tip = if ($EnableCancelLike) { '，含自动取消' } else { '' }
-                                Write-Log ('  点赞           : 开始 (需 ' + $needLike + ' 个' + $tip + ')') 'INFO'
+                                Write-Log "  Like           : start ($needLike needed)" 'INFO'
                             }
                             foreach ($it in $likeCandidates) {
                                 $i++; $itemId = [string]$it.item.id
-                                Write-InlineProgress ('[INFO]   点赞           : ' + $i + '/' + $needLike + ' (item=' + $itemId + ')')
+                                Write-InlineProgress "[INFO]   Like           : $i/$needLike (item=$itemId)"
 
                                 $likeOk = $false
                                 try {
@@ -1250,18 +1094,17 @@ function Invoke-MainFlow {
                                 }
                                 Start-Sleep -Milliseconds $RequestIntervalMs
                             }
-                            $cancelText = if ($EnableCancelLike) { '，取消 ' + $cancelLikeCount + '/' + $likeOkCount } else { '' }
+                            $cancelText = if ($EnableCancelLike) { ", unliked $cancelLikeCount/$likeOkCount" } else { '' }
                             $lvl = if ($likeOkCount -eq $likeCandidates.Count) { 'OK' } else { 'WARN' }
-                            Complete-InlineProgress ('  点赞           : 完成 (' + $likeOkCount + '/' + $likeCandidates.Count + $cancelText + ')') $lvl
+                            Complete-InlineProgress "  Like           : done ($likeOkCount/$($likeCandidates.Count)$cancelText)" $lvl
                         } catch {
-                            Write-Log ('  点赞           : 列表查询失败 ' + $_.Exception.Message) 'WARN'
+                            Write-Log "  Like           : list failed ($($_.Exception.Message))" 'WARN'
                         }
                     } else {
-                        Write-Log '  点赞           : 今日已满，跳过' 'OK'
+                        Write-Log '  Like           : already maxed' 'SKIP'
                     }
                 }
 
-                # 最终进度
                 try {
                     $taskAfter = Get-SklandDailyTask -GameId $gid -Silent
                     if ($browseDef) { $browseAfter = Get-TaskCountById -TaskResp $taskAfter -TaskId ([int]$browseDef.id) }
@@ -1269,56 +1112,51 @@ function Invoke-MainFlow {
                     if ($shareDef)  { $shareAfter  = Get-TaskCountById -TaskResp $taskAfter -TaskId ([int]$shareDef.id) }
                 } catch { }
 
-                if ($browseDef) { $browseDone = $browseBefore.ToString() + ' -> ' + $browseAfter.ToString() + ' (' + $browseDef.maxCount + ')' }
-                if ($likeDef)   { $likeDone   = $likeBefore.ToString() + ' -> ' + $likeAfter.ToString() + ' (' + $likeDef.maxCount + ')' }
-                if ($shareDef)  { $shareDone  = $shareBefore.ToString() + ' -> ' + $shareAfter.ToString() + ' (' + $shareDef.maxCount + ')' }
+                if ($browseDef) { $browseDone = "$browseBefore -> $browseAfter / $($browseDef.maxCount)" }
+                if ($likeDef)   { $likeDone   = "$likeBefore -> $likeAfter / $($likeDef.maxCount)" }
+                if ($shareDef)  { $shareDone  = "$shareBefore -> $shareAfter / $($shareDef.maxCount)" }
             }
         }
 
         $boardResults[[int]$gid] = @{
-            A = $aStatus
-            B = $bStatus
+            A      = $aStatus
+            B      = $bStatus
             Browse = $browseDone
             Like   = $likeDone
             Share  = $shareDone
             Cancel = $cancelLikeCount
         }
-
-        Write-Host ''
     }
 
-    # 10. SUMMARY
-    Write-Log '=== SUMMARY ===' 'INFO'
+    # 8. Summary
+    Write-SummaryHeader -Title '[SUMMARY] Skyland'
     foreach ($gid in $boardGameIds) {
         $r = $boardResults[[int]$gid]
         if (-not $r) { continue }
         $boardName = Get-SklandGameName -GameId $gid
-
         if ($roleInfoMap.ContainsKey([int]$gid)) {
             $ri = $roleInfoMap[[int]$gid]
-            Write-Log ('  - ' + $boardName + ' (' + $ri.Nickname + ', UID:' + $ri.RoleId + ')') 'INFO'
+            Write-Host "  - $boardName ($($ri.Nickname), UID:$($ri.RoleId))"
         } else {
-            Write-Log ('  - ' + $boardName) 'INFO'
+            Write-Host "  - $boardName"
         }
-
-        Write-Log ('      登岛检票       : ' + $r.B) 'INFO'
-        Write-Log ('      每日签到       : ' + $r.A) 'INFO'
-        if ($r.Browse -ne 'N/A') { Write-Log ('      浏览           : ' + $r.Browse) 'INFO' }
-        if ($r.Like   -ne 'N/A') { Write-Log ('      点赞           : ' + $r.Like)   'INFO' }
-        if ($r.Share  -ne 'N/A') { Write-Log ('      分享           : ' + $r.Share)  'INFO' }
-        if ($r.Cancel -gt 0)     { Write-Log ('      取消点赞       : ' + $r.Cancel + ' 个') 'INFO' }
+        Write-Host "      Board  : $($r.B)"
+        Write-Host "      Game   : $($r.A)"
+        if ($r.Browse -ne 'N/A') { Write-Host "      Browse : $($r.Browse)" }
+        if ($r.Like   -ne 'N/A') { Write-Host "      Like   : $($r.Like)" }
+        if ($r.Share  -ne 'N/A') { Write-Host "      Share  : $($r.Share)" }
+        if ($r.Cancel -gt 0)     { Write-Host "      Unlike : $($r.Cancel)" }
     }
+    Write-SummaryFooter -StartTime $startTime -HasError $hasError
 
-    Write-Log '脚本执行完成。' 'DONE'
+    if ($hasError) { exit 1 }
+    exit 0
 }
 
-# 执行
 try {
     Invoke-MainFlow
 } catch {
-    Write-Log ('主流程异常: ' + $_.Exception.Message) 'ERROR'
+    Write-Log "Fatal: $($_.Exception.Message)" 'FATAL'
     Write-Log ($_.ScriptStackTrace) 'ERROR'
-    try { [Console]::Out.Flush() } catch { }
-    Start-Sleep -Milliseconds 300
     exit 1
 }
