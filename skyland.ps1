@@ -137,15 +137,22 @@ function Get-SklandCredentials {
     )
     $phone = if (-not [string]::IsNullOrWhiteSpace($PhoneOverride)) { $PhoneOverride.Trim() } else { [string]$Store['phone'] }
 
-    $needsSave = $false
-    $password  = ''
+    $needsSave   = $false
+    $needProtect = $false
+    $unprot      = Unprotect-LocalSecret -StoredValue ([string]$Store['password']) -SecretLabel 'password'
+    $storedPass  = if (-not $unprot.Corrupted) { $unprot.Value } else { '' }
+
     if (-not [string]::IsNullOrWhiteSpace($PasswordOverride)) {
         $password = $PasswordOverride
+        if ($password -ne $storedPass) {
+            $needProtect = $true
+            $needsSave   = $true
+        }
     } else {
-        $unprot = Unprotect-LocalSecret -StoredValue ([string]$Store['password']) -SecretLabel 'password'
-        if (-not $unprot.Corrupted) {
-            $password = $unprot.Value
-            if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) { $needsSave = $true }
+        $password = $storedPass
+        if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) {
+            $needProtect = $true
+            $needsSave   = $true
         }
     }
 
@@ -165,12 +172,12 @@ function Get-SklandCredentials {
         if ([string]::IsNullOrWhiteSpace($phone) -or [string]::IsNullOrWhiteSpace($password)) {
             throw 'Aborted: credentials not provided.'
         }
-        $needsSave = $true
+        $needProtect = $true
+        $needsSave   = $true
     }
 
-    $protectedPass = Protect-LocalSecret -PlainText $password
-    if ([string]$Store['phone'] -ne $phone)            { $Store['phone']    = $phone;         $needsSave = $true }
-    if ([string]$Store['password'] -ne $protectedPass) { $Store['password'] = $protectedPass; $needsSave = $true }
+    if ([string]$Store['phone'] -ne $phone) { $Store['phone'] = $phone; $needsSave = $true }
+    if ($needProtect) { $Store['password'] = Protect-LocalSecret -PlainText $password }
 
     if ($needsSave) {
         if (Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'checkinRewards')) {

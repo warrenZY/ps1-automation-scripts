@@ -61,12 +61,16 @@ function Get-AccountCredentials {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][hashtable]$Store
     )
-    $account   = [string]$Store['account']
-    $needsSave = $false
+    $account     = [string]$Store['account']
+    $needsSave   = $false
+    $needProtect = $false
 
     $unprot   = Unprotect-LocalSecret -StoredValue ([string]$Store['password']) -SecretLabel 'password'
     $password = if (-not $unprot.Corrupted) { $unprot.Value } else { '' }
-    if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) { $needsSave = $true }
+    if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) {
+        $needProtect = $true
+        $needsSave   = $true
+    }
 
     $missing = @()
     if ([string]::IsNullOrWhiteSpace($account))  { $missing += 'account' }
@@ -84,12 +88,12 @@ function Get-AccountCredentials {
         if ([string]::IsNullOrWhiteSpace($account) -or [string]::IsNullOrWhiteSpace($password)) {
             throw 'Aborted: credentials not provided.'
         }
-        $needsSave = $true
+        $needProtect = $true
+        $needsSave   = $true
     }
 
-    $protectedPass = Protect-LocalSecret -PlainText $password
-    if ([string]$Store['account'] -ne $account)        { $Store['account']  = $account;       $needsSave = $true }
-    if ([string]$Store['password'] -ne $protectedPass) { $Store['password'] = $protectedPass; $needsSave = $true }
+    if ([string]$Store['account'] -ne $account) { $Store['account'] = $account; $needsSave = $true }
+    if ($needProtect) { $Store['password'] = Protect-LocalSecret -PlainText $password }
 
     if ($needsSave) {
         if (Save-JsonStore -Path $Path -Store $Store -PriorityKeys $priorityKeys) {

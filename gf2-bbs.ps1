@@ -8,7 +8,7 @@
       gf2-password              = dpapi:...
       bbs_community.token       = dpapi:...
       bbs_community.saved_at    = ISO-8601 timestamp
-      bbs_community.daily_cache = today's sign-in reward (exp, item, score)
+      bbs_community.daily_cache = today's sign-in reward (item_name, item_count, day)
 #>
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -76,13 +76,17 @@ $script:exchangeThisRun      = @()
 function Get-BbsCredentials {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $store     = Read-JsonStore -Path $Path
-    $account   = [string]$store['gf2-account']
-    $needsSave = $false
+    $store       = Read-JsonStore -Path $Path
+    $account     = [string]$store['gf2-account']
+    $needsSave   = $false
+    $needProtect = $false
 
     $unprot   = Unprotect-LocalSecret -StoredValue ([string]$store['gf2-password']) -SecretLabel 'gf2-password'
     $password = if (-not $unprot.Corrupted) { $unprot.Value } else { '' }
-    if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) { $needsSave = $true }
+    if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) {
+        $needProtect = $true
+        $needsSave   = $true
+    }
 
     $missing = @()
     if ([string]::IsNullOrWhiteSpace($account))  { $missing += 'gf2-account' }
@@ -94,18 +98,23 @@ function Get-BbsCredentials {
             throw "Missing credentials ($($missing -join ', ')) in non-interactive session."
         }
         Write-Host ''
-        Write-Host "  Enter credentials (password saved via Windows DPAPI). Press Enter to abort."
+        Write-Host '  Enter credentials (password saved via Windows DPAPI). Press Enter to abort.'
         if ([string]::IsNullOrWhiteSpace($account))  { $account = (Read-Host '  gf2-account').Trim() }
         if ([string]::IsNullOrWhiteSpace($password)) { $password = Read-SecretFromConsole -Prompt '  gf2-password' }
         if ([string]::IsNullOrWhiteSpace($account) -or [string]::IsNullOrWhiteSpace($password)) {
             throw 'Aborted: credentials not provided.'
         }
-        $needsSave = $true
+        $needProtect = $true
+        $needsSave   = $true
     }
 
-    $protectedPass = Protect-LocalSecret -PlainText $password
-    if ([string]$store['gf2-account'] -ne $account)        { $store['gf2-account']  = $account;       $needsSave = $true }
-    if ([string]$store['gf2-password'] -ne $protectedPass) { $store['gf2-password'] = $protectedPass; $needsSave = $true }
+    if ([string]$store['gf2-account'] -ne $account) {
+        $store['gf2-account'] = $account
+        $needsSave = $true
+    }
+    if ($needProtect) {
+        $store['gf2-password'] = Protect-LocalSecret -PlainText $password
+    }
 
     if ($needsSave) {
         if (-not (Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $bbsSlotName))) {
@@ -362,7 +371,8 @@ function Get-BbsToken {
                     try {
                         Write-Log 'Auth: verifying cached BBS token...' 'INFO'
                         $probeResp = Invoke-BbsApiRequest -Path '/community/member/info' -Method 'POST' -Body '{}' -Token $cachedToken
-                        $null = Assert-Success -Response $probeResp -Context '(cached token)' -Path '/community/member/info'
+                        $probeJson = Assert-Success -Response $probeResp -Context '(cached token)' -Path '/community/member/info'
+                        $script:commanderInfo = if ($probeJson.data -and $probeJson.data.user) { $probeJson.data.user } else { $null }
                         Write-Log 'Auth: cached token valid, reusing.' 'OK'
                         return $cachedToken
                     } catch [System.UnauthorizedAccessException] {
@@ -404,7 +414,8 @@ function Get-BbsToken {
 
         try {
             $verifyResp = Invoke-BbsApiRequest -Path '/community/member/info' -Method 'POST' -Body '{}' -Token $token
-            $null = Assert-Success -Response $verifyResp -Context '(new token)' -Path '/community/member/info'
+            $verifyJson = Assert-Success -Response $verifyResp -Context '(new token)' -Path '/community/member/info'
+            $script:commanderInfo = if ($verifyJson.data -and $verifyJson.data.user) { $verifyJson.data.user } else { $null }
             return $token
         } catch [System.UnauthorizedAccessException] {
             Write-Log "Auth: fresh token rejected: $($_.Exception.Message)" 'WARN'
@@ -428,6 +439,7 @@ function Invoke-WithTokenRecovery {
         & $Action
     } catch [System.UnauthorizedAccessException] {
         Write-Log "Auth: token expired mid-run, re-authenticating: $($_.Exception.Message)" 'WARN'
+        $script:commanderInfo = $null
         Clear-BbsToken -Path $tokenStoreFile
         $TokenRef.Value = Get-BbsToken -Credentials $Credentials
         & $Action
@@ -459,202 +471,220 @@ function Invoke-BbsSignIn {
     )
     Write-Host ''
     Write-Log 'Sign-in: checking daily status...' 'INFO'
-    $respStatus = Invoke-BbsApiRequest -Path '/community/task/get_current_sign_in_status' -Method 'GET' -Token $Token
-    $jsonStatus = Assert-Success -Response $respStatus -Context '(sign status)' -Path '/community/task/get_current_sign_in_status'
+    $respStatus = Invoke-BbsApiRequest -Path '/community/task/sign_in_record' -Method 'POST' -Body '{}' -Token $Token
+    $jsonStatus = Assert-Success -Response $respStatus -Context '(sign status)' -Path '/community/task/sign_in_record'
 
-    if ([bool]$jsonStatus.data.has_sign_in) {
+    $normal = $jsonStatus.data.normal
+    if ($normal -and [bool]$normal.today_signed) {
         $si = Get-BbsSignInCache -Today $Today
-        if ($si -is [hashtable]) {
-            $detail = "EXP +$($si['exp']), $($si['item_name']) x$($si['item_count']), Score +$($si['score'])"
+        if ($si -is [hashtable] -and $si['item_name']) {
+            $detail = "$($si['item_name']) x$($si['item_count']) (day $($si['signed_count'])/$($si['total_days']))"
             Write-Log "Sign-in: already done today ($detail)" 'SKIP'
             $script:signInSummary = "already ($detail)"
         } else {
-            Write-Log 'Sign-in: already done today, skipped' 'SKIP'
-            $script:signInSummary = 'already'
+            $dayInfo = @($normal.days) | Where-Object { [int]$_.day -eq [int]$normal.signed_count } | Select-Object -First 1
+            if ($dayInfo) {
+                $detail = "$($dayInfo.item_name) x$($dayInfo.item_count) (day $($normal.signed_count)/$($normal.total_days))"
+                Write-Log "Sign-in: already done today ($detail)" 'SKIP'
+                $script:signInSummary = "already ($detail)"
+            } else {
+                Write-Log "Sign-in: already done today (day $($normal.signed_count)/$($normal.total_days)), skipped" 'SKIP'
+                $script:signInSummary = "already (day $($normal.signed_count)/$($normal.total_days))"
+            }
         }
         return
     }
 
     Write-Log 'Sign-in: executing...' 'INFO'
     Start-Sleep -Milliseconds (Get-Random -Minimum 300 -Maximum 600)
-    $respSign = Invoke-BbsApiRequest -Path '/community/task/sign_in' -Method 'POST' -Body '{}' -Token $Token
-    $jsonSign = Assert-Success -Response $respSign -Context '(sign_in)' -Path '/community/task/sign_in'
+    $respSign = Invoke-BbsApiRequest -Path '/community/task/common_sign_in' -Method 'POST' -Body '{}' -Token $Token
+    $jsonSign = Assert-Success -Response $respSign -Context '(common_sign_in)' -Path '/community/task/common_sign_in'
 
-    $d = $jsonSign.data
+    $d    = $jsonSign.data
+    $norm = $d.normal
+    $reward = $null
+    if ($norm -and $norm.days) {
+        $reward = @($norm.days) | Where-Object { [int]$_.day -eq [int]$norm.signed_count } | Select-Object -First 1
+    }
+    if (-not $reward -and $normal -and $normal.next_sign_reward) {
+        $reward = $normal.next_sign_reward
+    }
+
+    $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name }  else { 'unknown' }
+    $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }    else { 0 }
+    $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }    else { 0 }
+    $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }      else { 0 }
+
     $signInRecord = @{
-        exp        = [int]$d.get_exp
-        item_name  = [string]$d.get_item_name
-        item_count = [int]$d.get_item_count
-        score      = [int]$d.get_score
-        signed_at  = (Get-BeijingNow).ToString('yyyy-MM-dd HH:mm:ss')
+        item_name    = $itemName
+        item_count   = $itemCount
+        signed_count = $signedCnt
+        total_days   = $totalDays
+        signed_at    = (Get-BeijingNow).ToString('yyyy-MM-dd HH:mm:ss')
     }
     Save-BbsSignInCache -Today $Today -SignInRecord $signInRecord
 
-    $detail = "EXP +$($signInRecord.exp), $($signInRecord.item_name) x$($signInRecord.item_count), Score +$($signInRecord.score)"
-    Write-Log "Sign-in: OK ($detail)" 'OK'
-    $script:signInSummary = "OK ($detail)"
+    $detail = "$itemName x$itemCount (day $signedCnt/$totalDays)"
+    if ($d.normal_success -eq $false) {
+        Write-Log "Sign-in: finished with normal_success=false ($detail)" 'WARN'
+        $script:signInSummary = "WARN ($detail)"
+    } else {
+        Write-Log "Sign-in: OK ($detail)" 'OK'
+        $script:signInSummary = "OK ($detail)"
+    }
 }
 
-function Invoke-BbsDailyBrowseAndLike {
+function Invoke-BbsDailyTasks {
     param([Parameter(Mandatory = $true)][string]$Token)
 
     Write-Host ''
-    Write-Log 'Tasks: querying browse & like progress...' 'INFO'
+    Write-Log 'Tasks: querying daily task progress...' 'INFO'
     $respTasks = Invoke-BbsApiRequest -Path '/community/task/get_current_task_list' -Method 'GET' -Token $Token
     $jsonTasks = Assert-Success -Response $respTasks -Context '(daily tasks)' -Path '/community/task/get_current_task_list'
 
     $browseTask = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '浏览帖子' } | Select-Object -First 1
     $likeTask   = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '点赞帖子' } | Select-Object -First 1
+    $shareTask  = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '分享帖子' } | Select-Object -First 1
 
     $browseDone   = if ($browseTask) { [int]$browseTask.complete_count } else { 0 }
     $likeDone     = if ($likeTask)   { [int]$likeTask.complete_count }   else { 0 }
+    $shareDone    = if ($shareTask)  { [int]$shareTask.complete_count }  else { 0 }
     $browseNeeded = [Math]::Max(0, 3 - $browseDone)
     $likeNeeded   = [Math]::Max(0, 3 - $likeDone)
 
-    Write-Log "Tasks: browse $browseDone/3 (need $browseNeeded) | like $likeDone/3 (need $likeNeeded)" 'INFO'
+    Write-Log "Tasks: browse $browseDone/3 (need $browseNeeded) | like $likeDone/3 (need $likeNeeded) | share $shareDone/1" 'INFO'
 
+    $pinnedIds = @()
+    if ($browseNeeded -gt 0 -or $likeNeeded -gt 0 -or $shareDone -lt 1) {
+        Write-Log 'Tasks: fetching pinned topics (category_id=1)...' 'INFO'
+        $respTop = Invoke-BbsApiRequest -Path '/community/top?category_id=1' -Method 'GET' -Token $Token
+        $jsonTop = Assert-Success -Response $respTop -Context '(top)' -Path '/community/top'
+        foreach ($item in @($jsonTop.data)) {
+            $tid = [int]$item.topic_id
+            if ($tid -gt 0 -and $pinnedIds -notcontains $tid) { $pinnedIds += $tid }
+        }
+    }
+
+    # Browse & Like
     if ($browseNeeded -eq 0 -and $likeNeeded -eq 0) {
         Write-Log 'Tasks: browse and like already maxed, skipped' 'SKIP'
         $script:browseProgress = "$browseDone/3 (maxed)"
         $script:likeProgress   = "$likeDone/3 (maxed)"
-        return
-    }
-
-    $pinnedIds = @()
-    Write-Log 'Tasks: fetching pinned topics (category_id=1)...' 'INFO'
-    $respTop = Invoke-BbsApiRequest -Path '/community/top?category_id=1' -Method 'GET' -Token $Token
-    $jsonTop = Assert-Success -Response $respTop -Context '(top)' -Path '/community/top'
-    foreach ($item in @($jsonTop.data)) {
-        $tid = [int]$item.topic_id
-        if ($tid -gt 0 -and $pinnedIds -notcontains $tid) { $pinnedIds += $tid }
-    }
-
-    $candidateIds = @($pinnedIds)
-    if ($browseNeeded -gt 0 -and $candidateIds.Count -lt $browseNeeded) {
-        $listPath = '/community/topic/list?sort_type=1&category_id=1&query_type=1&theme_id=0' +
-                    '&pub_time=0&reply_time=0&update_time=0&hot_value=0&last_tid=0&is_new_mark=0'
-        $respList = Invoke-BbsApiRequest -Path $listPath -Method 'GET' -Token $Token
-        $jsonList = Assert-Success -Response $respList -Context '(topic list)' -Path '/community/topic/list'
-        foreach ($item in @($jsonList.data.list)) {
-            $tid = [int]$item.topic_id
-            if ($tid -gt 0 -and $candidateIds -notcontains $tid) { $candidateIds += $tid }
-            if ($candidateIds.Count -ge ($browseNeeded + 2)) { break }
-        }
-    }
-
-    $browsed   = 0
-    $likedOk   = 0
-    $unlikedOk = 0
-    $pinnedTarget = @($pinnedIds | Select-Object -First 3)
-
-    foreach ($tid in $pinnedTarget) {
-        try {
-            $detailPath = "/community/topic/{0}" -f $tid
-            $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method 'GET' -Token $Token
-            $jsonDetail = Assert-Success -Response $respDetail -Context "(topic $tid)" -Path $detailPath
-        } catch [System.UnauthorizedAccessException] {
-            throw
-        } catch {
-            Write-Log "Tasks: failed to load topic $tid : $($_.Exception.Message)" 'WARN'
-            continue
-        }
-
-        $title  = [string]$jsonDetail.data.title
-        $isLike = [bool]$jsonDetail.data.is_like
-
-        if ($browsed -lt $browseNeeded) {
-            $browsed++
-            Write-Log "Tasks: browsed $tid '$title' ($browsed/$browseNeeded)" 'OK'
-            Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
-        }
-
-        if ($likeNeeded -gt 0) {
-            $likePath = "/community/topic/like/{0}?id={0}" -f $tid
-
-            if ($isLike) {
-                try {
-                    $respPre = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
-                    $null = Assert-Success -Response $respPre -Context "(pre-unlike $tid)" -Path $likePath
-                    Write-Log "Tasks: pre-unliked topic $tid" 'INFO'
-                    Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
-                } catch [System.UnauthorizedAccessException] {
-                    throw
-                } catch {
-                    Write-Log "Tasks: pre-unlike failed ($tid): $($_.Exception.Message)" 'WARN'
-                }
-            }
-
-            try {
-                $respLike = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
-                $null = Assert-Success -Response $respLike -Context "(like $tid)" -Path $likePath
-                $likedOk++
-                Write-Log "Tasks: liked $tid ($likedOk/$($pinnedTarget.Count))" 'OK'
-                Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
-            } catch [System.UnauthorizedAccessException] {
-                throw
-            } catch {
-                Write-Log "Tasks: like failed ($tid): $($_.Exception.Message)" 'WARN'
-                continue
-            }
-
-            try {
-                $respUnlike = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
-                $null = Assert-Success -Response $respUnlike -Context "(unlike $tid)" -Path $likePath
-                $unlikedOk++
-                Write-Log "Tasks: unliked $tid" 'OK'
-                Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
-            } catch [System.UnauthorizedAccessException] {
-                throw
-            } catch {
-                Write-Log "Tasks: unlike failed ($tid): $($_.Exception.Message)" 'WARN'
+    } else {
+        $candidateIds = @($pinnedIds)
+        if ($browseNeeded -gt 0 -and $candidateIds.Count -lt $browseNeeded) {
+            $listPath = '/community/topic/list?sort_type=1&category_id=1&query_type=1&theme_id=0' +
+                        '&pub_time=0&reply_time=0&update_time=0&hot_value=0&last_tid=0&is_new_mark=0'
+            $respList = Invoke-BbsApiRequest -Path $listPath -Method 'GET' -Token $Token
+            $jsonList = Assert-Success -Response $respList -Context '(topic list)' -Path '/community/topic/list'
+            foreach ($item in @($jsonList.data.list)) {
+                $tid = [int]$item.topic_id
+                if ($tid -gt 0 -and $candidateIds -notcontains $tid) { $candidateIds += $tid }
+                if ($candidateIds.Count -ge ($browseNeeded + 2)) { break }
             }
         }
-    }
 
-    if ($browsed -lt $browseNeeded) {
-        foreach ($tid in $candidateIds) {
-            if ($browsed -ge $browseNeeded) { break }
-            if ($pinnedTarget -contains $tid) { continue }
+        $browsed      = 0
+        $likedOk      = 0
+        $unlikedOk    = 0
+        $pinnedTarget = @($pinnedIds | Select-Object -First 3)
+
+        foreach ($tid in $pinnedTarget) {
             try {
                 $detailPath = "/community/topic/{0}" -f $tid
                 $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method 'GET' -Token $Token
                 $jsonDetail = Assert-Success -Response $respDetail -Context "(topic $tid)" -Path $detailPath
-                $browsed++
-                Write-Log "Tasks: browsed $tid '$($jsonDetail.data.title)' ($browsed/$browseNeeded)" 'OK'
-                Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
             } catch [System.UnauthorizedAccessException] {
                 throw
             } catch {
                 Write-Log "Tasks: failed to load topic $tid : $($_.Exception.Message)" 'WARN'
+                continue
+            }
+
+            $title  = [string]$jsonDetail.data.title
+            $isLike = [bool]$jsonDetail.data.is_like
+
+            if ($browsed -lt $browseNeeded) {
+                $browsed++
+                Write-Log "Tasks: browsed $tid '$title' ($browsed/$browseNeeded)" 'OK'
+                Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
+            }
+
+            if ($likeNeeded -gt 0) {
+                $likePath = "/community/topic/like/{0}?id={0}" -f $tid
+
+                if ($isLike) {
+                    try {
+                        $respPre = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
+                        $null = Assert-Success -Response $respPre -Context "(pre-unlike $tid)" -Path $likePath
+                        Write-Log "Tasks: pre-unliked topic $tid" 'INFO'
+                        Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
+                    } catch [System.UnauthorizedAccessException] {
+                        throw
+                    } catch {
+                        Write-Log "Tasks: pre-unlike failed ($tid): $($_.Exception.Message)" 'WARN'
+                    }
+                }
+
+                try {
+                    $respLike = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
+                    $null = Assert-Success -Response $respLike -Context "(like $tid)" -Path $likePath
+                    $likedOk++
+                    Write-Log "Tasks: liked $tid ($likedOk/$($pinnedTarget.Count))" 'OK'
+                    Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
+                } catch [System.UnauthorizedAccessException] {
+                    throw
+                } catch {
+                    Write-Log "Tasks: like failed ($tid): $($_.Exception.Message)" 'WARN'
+                    continue
+                }
+
+                try {
+                    $respUnlike = Invoke-BbsApiRequest -Path $likePath -Method 'GET' -Token $Token
+                    $null = Assert-Success -Response $respUnlike -Context "(unlike $tid)" -Path $likePath
+                    $unlikedOk++
+                    Write-Log "Tasks: unliked $tid" 'OK'
+                    Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
+                } catch [System.UnauthorizedAccessException] {
+                    throw
+                } catch {
+                    Write-Log "Tasks: unlike failed ($tid): $($_.Exception.Message)" 'WARN'
+                }
             }
         }
+
+        if ($browsed -lt $browseNeeded) {
+            foreach ($tid in $candidateIds) {
+                if ($browsed -ge $browseNeeded) { break }
+                if ($pinnedTarget -contains $tid) { continue }
+                try {
+                    $detailPath = "/community/topic/{0}" -f $tid
+                    $respDetail = Invoke-BbsApiRequest -Path $detailPath -Method 'GET' -Token $Token
+                    $jsonDetail = Assert-Success -Response $respDetail -Context "(topic $tid)" -Path $detailPath
+                    $browsed++
+                    Write-Log "Tasks: browsed $tid '$($jsonDetail.data.title)' ($browsed/$browseNeeded)" 'OK'
+                    Start-Sleep -Milliseconds (Get-Random -Minimum 800 -Maximum 1500)
+                } catch [System.UnauthorizedAccessException] {
+                    throw
+                } catch {
+                    Write-Log "Tasks: failed to load topic $tid : $($_.Exception.Message)" 'WARN'
+                }
+            }
+        }
+
+        $script:browseProgress = if ($browseNeeded -eq 0) { "$browseDone/3 (maxed)" } else { "$browseDone -> $([Math]::Min(3, $browseDone + $browsed))/3" }
+        $script:likeProgress   = if ($likeNeeded -eq 0) { "$likeDone/3 (maxed)" } else { "$likeDone -> $([Math]::Min(3, $likeDone + $likedOk))/3 (unliked: $unlikedOk)" }
     }
 
-    $script:browseProgress = if ($browseNeeded -eq 0) { "$browseDone/3 (maxed)" } else { "$browseDone -> $([Math]::Min(3, $browseDone + $browsed))/3" }
-    $script:likeProgress   = if ($likeNeeded -eq 0) { "$likeDone/3 (maxed)" } else { "$likeDone -> $([Math]::Min(3, $likeDone + $likedOk))/3 (unliked: $unlikedOk)" }
-}
-
-function Invoke-BbsDailyShare {
-    param([Parameter(Mandatory = $true)][string]$Token)
-
+    # Share
     Write-Host ''
-    Write-Log 'Share: checking daily share task...' 'INFO'
-    $respTasks = Invoke-BbsApiRequest -Path '/community/task/get_current_task_list' -Method 'GET' -Token $Token
-    $jsonTasks = Assert-Success -Response $respTasks -Context '(daily tasks)' -Path '/community/task/get_current_task_list'
-
-    $shareTask = $jsonTasks.data.daily_task | Where-Object { $_.task_name -eq '分享帖子' } | Select-Object -First 1
-    $shareDone = if ($shareTask) { [int]$shareTask.complete_count } else { 0 }
-
     if ($shareDone -ge 1) {
         Write-Log "Share: already done ($shareDone/1), skipped" 'SKIP'
         $script:shareSummary = "$shareDone/1 (maxed)"
         return
     }
 
-    $respTop = Invoke-BbsApiRequest -Path '/community/top?category_id=1' -Method 'GET' -Token $Token
-    $jsonTop = Assert-Success -Response $respTop -Context '(top)' -Path '/community/top'
-
-    $shareTid = if ($jsonTop.data -and $jsonTop.data.Count -gt 0) { [int]$jsonTop.data[0].topic_id } else { 0 }
+    $shareTid = if ($pinnedIds.Count -gt 0) { [int]$pinnedIds[0] } else { 0 }
     if ($shareTid -le 0) { throw 'No pinned topic found for share task.' }
 
     $sharePath = "/community/topic/share/{0}?id={0}" -f $shareTid
@@ -674,6 +704,7 @@ function Invoke-BbsDailyExchange {
     $jsonList = Assert-Success -Response $respList -Context '(exchange list)' -Path '/community/item/exchange_list'
 
     $items = @($jsonList.data.list)
+    $script:exchangeListSnapshot = $items
     if ($items.Count -eq 0) {
         Write-Log 'Exchange: no items available' 'INFO'
         return
@@ -724,14 +755,16 @@ function Invoke-BbsDailyExchange {
     }
     $script:exchangeThisRun = $thisRun
 
-    Write-Log 'Exchange: refreshing list...' 'INFO'
-    $respList2 = Invoke-BbsApiRequest -Path '/community/item/exchange_list' -Method 'GET' -Token $Token
-    $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
-    $script:exchangeListSnapshot = @($jsonList2.data.list)
-    foreach ($it in $script:exchangeListSnapshot) {
-        if ($exchangeConfig.ContainsKey([string]$it.item_name)) {
-            $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
-            Write-Host ("  - {0,-8} done={1}/{2} rem={3}" -f $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
+    if ($thisRun.Count -gt 0) {
+        Write-Log 'Exchange: refreshing list...' 'INFO'
+        $respList2 = Invoke-BbsApiRequest -Path '/community/item/exchange_list' -Method 'GET' -Token $Token
+        $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
+        $script:exchangeListSnapshot = @($jsonList2.data.list)
+        foreach ($it in $script:exchangeListSnapshot) {
+            if ($exchangeConfig.ContainsKey([string]$it.item_name)) {
+                $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
+                Write-Host ("  - {0,-8} done={1}/{2} rem={3}" -f $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
+            }
         }
     }
 }
@@ -778,10 +811,11 @@ try {
     $bbsToken = Get-BbsToken -Credentials $bbsCredentials
 
     Invoke-WithTokenRecovery -TokenRef ([ref]$bbsToken) -Credentials $bbsCredentials -Action {
-        $script:commanderInfo = Get-BbsCommanderInfo -Token $bbsToken
+        if ($null -eq $script:commanderInfo) {
+            $script:commanderInfo = Get-BbsCommanderInfo -Token $bbsToken
+        }
         Invoke-BbsSignIn -Token $bbsToken -Today $today
-        Invoke-BbsDailyBrowseAndLike -Token $bbsToken
-        Invoke-BbsDailyShare -Token $bbsToken
+        Invoke-BbsDailyTasks -Token $bbsToken
         Invoke-BbsDailyExchange -Token $bbsToken
     }
 
