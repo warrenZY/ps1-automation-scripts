@@ -1,16 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Checks and updates locally existing *.ps1 scripts against GitHub.
+    Checks and updates locally existing *.ps1 scripts and README.md against GitHub.
 .DESCRIPTION
-    Compares local scripts against https://github.com/warrenZY/ps1-automation-scripts
-    using GitHub Trees API (Git blob SHA-1) without requiring git.exe.
-    Automatically normalizes Windows CRLF and UTF-8 BOM to prevent false positives.
+    Compares local files against https://github.com/warrenZY/ps1-automation-scripts.
+    Detects both content changes and filename casing mismatches (e.g. readme.md vs README.md),
+    and safely updates files while preserving GitHub canonical casing on Windows NTFS.
 #>
 
 [CmdletBinding()]
 param(
-    [string]$TargetDir = '',   # Empty = check current script directory; or pass explicit path
+    [string]$TargetDir = '',   # Empty = current directory; or pass explicit directory
     [string]$RepoOwner = 'warrenZY',
     [string]$RepoName  = 'ps1-automation-scripts',
     [string]$Branch    = 'main',
@@ -110,26 +110,45 @@ function Test-LocalMatchesRemoteSha {
     return $false
 }
 
-function Save-Ps1BytesAtomic {
+function Save-FileBytesAtomicWithCase {
     param(
-        [Parameter(Mandatory = $true)][string]$DestPath,
-        [Parameter(Mandatory = $true)][byte[]]$Bytes
+        [Parameter(Mandatory = $true)][string]$CurrentPath,
+        [Parameter(Mandatory = $true)][string]$CanonicalPath,
+        [Parameter(Mandatory = $true)][byte[]]$Bytes,
+        [bool]$EnsureUtf8Bom = $false
     )
     $outBytes = $Bytes
-    $hasBom   = ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
-    if (-not $hasBom) {
-        $outBytes = New-Object byte[] (3 + $Bytes.Length)
-        $outBytes[0] = 0xEF; $outBytes[1] = 0xBB; $outBytes[2] = 0xBF
-        [Array]::Copy($Bytes, 0, $outBytes, 3, $Bytes.Length)
+    if ($EnsureUtf8Bom) {
+        $hasBom = ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
+        if (-not $hasBom) {
+            $outBytes = New-Object byte[] (3 + $Bytes.Length)
+            $outBytes[0] = 0xEF; $outBytes[1] = 0xBB; $outBytes[2] = 0xBF
+            [Array]::Copy($Bytes, 0, $outBytes, 3, $Bytes.Length)
+        }
     }
 
-    $tmp = "$DestPath.tmp"
-    try {
-        [System.IO.File]::WriteAllBytes($tmp, $outBytes)
-        Move-Item -LiteralPath $tmp -Destination $DestPath -Force -ErrorAction Stop
-    } catch {
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        throw
+    $parentDir = Split-Path -Path $CanonicalPath -Parent
+    if (-not (Test-Path -LiteralPath $parentDir)) {
+        $null = New-Item -ItemType Directory -Path $parentDir -Force
+    }
+
+    $tmp = "$CanonicalPath.tmp"
+    [System.IO.File]::WriteAllBytes($tmp, $outBytes)
+
+    if (Test-Path -LiteralPath $CurrentPath) {
+        # Intermediate rename to defeat NTFS directory tunneling case restoration
+        $tempHold = "$CurrentPath.casetmp_$([Guid]::NewGuid().ToString('N'))"
+        Move-Item -LiteralPath $CurrentPath -Destination $tempHold -Force
+        try {
+            Move-Item -LiteralPath $tmp -Destination $CanonicalPath -Force
+        } catch {
+            Move-Item -LiteralPath $tempHold -Destination $CurrentPath -Force -ErrorAction SilentlyContinue
+            throw
+        } finally {
+            Remove-Item -LiteralPath $tempHold -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Move-Item -LiteralPath $tmp -Destination $CanonicalPath -Force
     }
 }
 
@@ -146,18 +165,17 @@ if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
 }
 
 $targetDirFull = (Resolve-Path -LiteralPath $TargetDir).Path.TrimEnd('\')
-$selfFullPath  = $PSCommandPath
 
-$localPs1Files = @(Get-ChildItem -LiteralPath $targetDirFull -Filter '*.ps1' -File -Recurse | Where-Object {
-    $full = $_.FullName
-    $rel  = $full.Substring($targetDirFull.Length + 1)
-    ($full -ne $selfFullPath) -and
+$localFiles = @(Get-ChildItem -LiteralPath $targetDirFull -File -Recurse | Where-Object {
+    $rel = $_.FullName.Substring($targetDirFull.Length + 1)
+    ($_.Extension -ieq '.ps1' -or $_.Name -ieq 'README.md') -and
     ($rel -notlike 'logs\*') -and
-    ($rel -notlike 'backup\*')
+    ($rel -notlike 'backup\*') -and
+    ($rel -notlike '.git\*')
 } | Sort-Object FullName)
 
-if ($localPs1Files.Count -eq 0) {
-    Write-UpdaterLog 'No local *.ps1 files found.' 'WARN'
+if ($localFiles.Count -eq 0) {
+    Write-UpdaterLog 'No trackable local files (*.ps1 / README.md) found.' 'WARN'
     exit 0
 }
 
@@ -171,10 +189,16 @@ try {
     $treeResp = Invoke-GitHubJson -Url "$apiBase/git/trees/$Branch`?recursive=1"
     if ($treeResp.truncated) { Write-UpdaterLog 'GitHub tree response was truncated.' 'WARN' }
 
-    $remoteMap = @{}
+    $remoteMap = New-Object System.Collections.Hashtable ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($treeResp.tree)) {
-        if ($entry.type -eq 'blob' -and ([string]$entry.path).EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $remoteMap[[string]$entry.path] = ([string]$entry.sha).ToLowerInvariant()
+        if ($entry.type -eq 'blob') {
+            $p = [string]$entry.path
+            if ($p.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase) -or $p -ieq 'README.md') {
+                $remoteMap[$p] = @{
+                    Path = $p
+                    Sha  = ([string]$entry.sha).ToLowerInvariant()
+                }
+            }
         }
     }
 } catch {
@@ -186,7 +210,7 @@ Write-Host ''
 $pendingUpdates = @()
 $upToDateCount  = 0
 
-foreach ($lf in $localPs1Files) {
+foreach ($lf in $localFiles) {
     $relWin = $lf.FullName.Substring($targetDirFull.Length + 1)
     $relGit = $relWin -replace '\\', '/'
 
@@ -196,13 +220,31 @@ foreach ($lf in $localPs1Files) {
         continue
     }
 
-    $remoteSha = $remoteMap[$relGit]
-    if (Test-LocalMatchesRemoteSha -LocalPath $lf.FullName -RemoteSha $remoteSha) {
-        Write-UpdaterLog "  [OK]     $relGit" 'INFO'
+    $remoteEntry   = $remoteMap[$relGit]
+    $matchesSha    = Test-LocalMatchesRemoteSha -LocalPath $lf.FullName -RemoteSha $remoteEntry.Sha
+    $relLocalExact = $relWin -replace '\\', '/'
+    $caseMatches   = ($relLocalExact -ceq $remoteEntry.Path)
+
+    if ($matchesSha -and $caseMatches) {
+        Write-UpdaterLog "  [OK]     $($remoteEntry.Path)" 'INFO'
         $upToDateCount++
+    } elseif ($matchesSha -and (-not $caseMatches)) {
+        Write-UpdaterLog "  [CASE]   $($remoteEntry.Path) (case fix '$relLocalExact' -> '$($remoteEntry.Path)')" 'UPDATE'
+        $pendingUpdates += [PSCustomObject]@{
+            RemotePath = $remoteEntry.Path
+            Sha        = $remoteEntry.Sha
+            LocalPath  = $lf.FullName
+            Reason     = 'CASE'
+        }
     } else {
-        Write-UpdaterLog "  [DIFF]   $relGit (update available)" 'UPDATE'
-        $pendingUpdates += [PSCustomObject]@{ Path = $relGit; Sha = $remoteSha; LocalPath = $lf.FullName }
+        $tag = if (-not $caseMatches) { "(update + case fix '$relLocalExact' -> '$($remoteEntry.Path)')" } else { "(update available)" }
+        Write-UpdaterLog "  [DIFF]   $($remoteEntry.Path) $tag" 'UPDATE'
+        $pendingUpdates += [PSCustomObject]@{
+            RemotePath = $remoteEntry.Path
+            Sha        = $remoteEntry.Sha
+            LocalPath  = $lf.FullName
+            Reason     = 'DIFF'
+        }
     }
 }
 
@@ -210,7 +252,7 @@ Write-Host ''
 Write-UpdaterLog "Summary: $upToDateCount up to date, $($pendingUpdates.Count) update(s) available." 'INFO'
 
 if ($pendingUpdates.Count -eq 0) {
-    Write-UpdaterLog 'All matching local scripts are up to date.' 'DONE'
+    Write-UpdaterLog 'All matching local files are up to date.' 'DONE'
     exit 0
 }
 
@@ -238,7 +280,7 @@ $updated    = 0
 
 Write-Host ''
 foreach ($item in $pendingUpdates) {
-    $escapedPath = (($item.Path -split '/') | ForEach-Object { [System.Uri]::EscapeDataString($_) }) -join '/'
+    $escapedPath = (($item.RemotePath -split '/') | ForEach-Object { [System.Uri]::EscapeDataString($_) }) -join '/'
     $rawUrl      = "$rawBase/$escapedPath"
 
     try {
@@ -248,19 +290,23 @@ foreach ($item in $pendingUpdates) {
             throw "SHA mismatch (expected $($item.Sha), got $actualSha)"
         }
 
-        $bakPath = Join-Path -Path $backupRoot -ChildPath ($item.Path -replace '/', '\')
+        # Backup current local file
+        $bakPath = Join-Path -Path $backupRoot -ChildPath ($item.RemotePath -replace '/', '\')
         $bakDir  = Split-Path -Path $bakPath -Parent
         if (-not (Test-Path -LiteralPath $bakDir)) {
             $null = New-Item -ItemType Directory -Path $bakDir -Force
         }
         Copy-Item -LiteralPath $item.LocalPath -Destination $bakPath -Force -ErrorAction Stop
 
-        Save-Ps1BytesAtomic -DestPath $item.LocalPath -Bytes $bytes
+        $canonicalPath = Join-Path -Path $targetDirFull -ChildPath ($item.RemotePath -replace '/', '\')
+        $isPs1         = $item.RemotePath.EndsWith('.ps1', [System.StringComparison]::OrdinalIgnoreCase)
+
+        Save-FileBytesAtomicWithCase -CurrentPath $item.LocalPath -CanonicalPath $canonicalPath -Bytes $bytes -EnsureUtf8Bom:$isPs1
         $updated++
-        Write-UpdaterLog "Updated: $($item.Path)" 'OK'
+        Write-UpdaterLog "Updated: $($item.RemotePath)" 'OK'
     } catch {
         $failed++
-        Write-UpdaterLog "Failed: $($item.Path) -> $($_.Exception.Message)" 'ERROR'
+        Write-UpdaterLog "Failed: $($item.RemotePath) -> $($_.Exception.Message)" 'ERROR'
     }
 }
 
