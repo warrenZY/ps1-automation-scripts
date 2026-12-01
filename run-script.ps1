@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Standalone launcher for automation scripts in target directories.
@@ -6,16 +6,19 @@
 
 [CmdletBinding()]
 param(
-    [string[]]$TargetDirs = @(
-        '{YOUR PATH}'
-    ),
+    [string[]]$TargetDirs = @(),   # Empty = scan current script directory; or set explicit paths
     [string]$LogDir = '',
-    [int]$MaxLogFiles = 10,   # 0 = keep all logs; >0 = keep newest N run_*.log files
+    [int]$MaxLogFiles = 10,        # 0 = keep all logs; >0 = keep newest N run_*.log files
     [switch]$NoPause
 )
 
 $selfPath    = $PSCommandPath
+$selfName    = if ($selfPath) { Split-Path -Path $selfPath -Leaf } else { 'run-script.ps1' }
 $launcherDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+
+if ($null -eq $TargetDirs -or $TargetDirs.Count -eq 0) {
+    $TargetDirs = @($launcherDir)
+}
 
 if ([string]::IsNullOrWhiteSpace($LogDir)) {
     $firstValid = $TargetDirs | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
@@ -71,6 +74,8 @@ try {
 
         $scripts = @(Get-ChildItem -LiteralPath $dir -Filter '*.ps1' -File | Where-Object {
             $_.FullName -ne $selfPath -and
+            $_.Name -ne $selfName -and
+            $_.Name -ne 'run-script.ps1' -and
             $_.Name -ne 'Common.ps1' -and
             (-not $_.Name.StartsWith('_'))
         } | Sort-Object Name)
