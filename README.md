@@ -8,7 +8,7 @@
 
 | 文件 | 说明 |
 | :--- | :--- |
-| **`run-script.ps1`** | 独立总启动器（可放任意位置）。按序运行指定目录下顶层 `*.ps1`（跳过 `Common.ps1` 与 `_*`），日志存至 `logs\`，默认保留最新 **10** 份日志（`$MaxLogFiles = 10`）。 |
+| **`run-script.ps1`** | 总启动器。默认扫描自身所在目录（外置时可通过 `-TargetDirs` 指定目标目录），按序运行顶层 `*.ps1`（自动跳过自身、`Common.ps1` 与 `_*`）；日志存至 `logs\`，默认保留最新 **10** 份（`$MaxLogFiles = 10`）。 |
 | **`_check-update.ps1`** | 独立更新工具。基于 GitHub API 比对本地已存在的同名 `*.ps1` 是否有更新（自动兼容 BOM/CRLF）；支持 `-CheckOnly` / `-Apply`，更新前自动备份至 `backup\`，不触碰 JSON 与日志。 |
 | **`shared\Common.ps1`** | 公共库。封装 DPAPI 本地加解密、原子化 JSON 读写、统一日志与截断 JSON 输出、PS 5.1 UTF-8 及 HTTP 异常体解析。 |
 | **`gf2-bbs.ps1`** | 少前2社区：登录与 Token 恢复、签到（`sign_in_record` / `common_sign_in`）、浏览/点赞（自动取消）/分享、按 `gf2-tokens.json` 心愿单兑换、今日积分统计。 |
@@ -21,11 +21,9 @@
 ## 二、目录结构
 
 ```text
-任意位置（如桌面）\
-├── run-script.ps1                 # 总启动器（按需配置 $TargetDirs）
-└── _check-update.ps1              # 更新检查脚本（也可放目标目录内）
-
-目标脚本目录\
+脚本目录\
+├── run-script.ps1                 # 总启动器（也可另存一份到桌面并传入 -TargetDirs）
+├── _check-update.ps1              # 更新检查脚本（带 _ 前缀，启动器会自动跳过）
 ├── shared\Common.ps1              # 公共基础库
 ├── gf2-bbs.ps1                    # + gf2-tokens.json
 ├── skyland.ps1                    # + skyland-tokens.json
@@ -110,20 +108,31 @@
 ## 四、使用方式
 
 1. **环境要求**：Windows 10/11 + Windows PowerShell 5.1；所有 `.ps1` 文件请使用 **UTF-8 with BOM** 编码保存。
-2. **首次运行**：修改 `run-script.ps1` 顶部的 `$TargetDirs` 后直接执行，缺少凭据时按提示输入即可自动加密保存（贴吧 `BDUSS` 需在浏览器登录 `tieba.baidu.com` 后从 `F12 -> Application -> Cookies` 复制）。
+2. **首次运行**：在脚本目录直接运行 `run-script.ps1`，缺少凭据时按提示输入即可自动加密保存（贴吧 `BDUSS` 需在浏览器登录 `tieba.baidu.com` 后从 `F12 -> Application -> Cookies` 复制）。
    ```powershell
-   powershell -ExecutionPolicy Bypass -File "你的路径\run-script.ps1"
+   powershell -ExecutionPolicy Bypass -File "脚本目录\run-script.ps1"
    ```
-3. **计划任务（无人值守）**：加上 `-NoPause` 参数，跑完不等待回车：
+3. **通过桌面快捷方式传参运行（推荐）**：无需在桌面复制脚本，也无需修改源码即可保持与仓库一致：
+   * 在桌面空白处右键 → **新建** → **快捷方式**。
+   * **请键入对象的位置** 填入以下内容（若 `run-script.ps1` 本身就在 `脚本目录` 内，也可省略后面的 `-TargetDirs` 参数）：
+     ```text
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "启动器路径\run-script.ps1" -TargetDirs "脚本目录"
+     ```
+     示例：
+     ```text
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\Game\少女前线2网页活动脚本\run-script.ps1" -TargetDirs "D:\Game\少女前线2网页活动脚本"
+     ```
+   * 点击 **下一步**，命名为 `每日自动签到` 完成创建；后续直接双击桌面快捷方式即可运行。
+4. **计划任务（无人值守）**：加上 `-NoPause` 参数，跑完不等待回车：
    ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "你的路径\run-script.ps1" -NoPause
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "脚本目录\run-script.ps1" -NoPause
    ```
-4. **检查更新**：
+5. **检查更新**（若 `_check-update.ps1` 放在外部目录，请同时传入 `-TargetDir "脚本目录"`）：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File "你的路径\_check-update.ps1"          # 交互确认更新
-   powershell -ExecutionPolicy Bypass -File "你的路径\_check-update.ps1" -Apply   # 直接备份并更新
+   powershell -ExecutionPolicy Bypass -File "脚本目录\_check-update.ps1"          # 交互确认更新
+   powershell -ExecutionPolicy Bypass -File "脚本目录\_check-update.ps1" -Apply   # 直接备份并更新
    ```
-5. **临时停用某个脚本**：在文件名前加下划线（如 `_tieba.ps1`），启动器会自动跳过。
+6. **临时停用某个脚本**：在文件名前加下划线（如 `_tieba.ps1`），启动器会自动跳过。
 
 ---
 
