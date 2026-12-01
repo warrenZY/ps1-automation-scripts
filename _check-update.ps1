@@ -1,12 +1,16 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Checks and updates locally existing *.ps1 scripts against GitHub.
+.DESCRIPTION
+    Compares local scripts against https://github.com/warrenZY/ps1-automation-scripts
+    using GitHub Trees API (Git blob SHA-1) without requiring git.exe.
+    Automatically normalizes Windows CRLF and UTF-8 BOM to prevent false positives.
 #>
 
 [CmdletBinding()]
 param(
-    [string]$TargetDir = 'D:\Game\少女前线2网页活动脚本',
+    [string]$TargetDir = '',   # Empty = check current script directory; or pass explicit path
     [string]$RepoOwner = 'warrenZY',
     [string]$RepoName  = 'ps1-automation-scripts',
     [string]$Branch    = 'main',
@@ -14,6 +18,10 @@ param(
     [switch]$Apply,
     [switch]$CheckOnly
 )
+
+if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+    $TargetDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+}
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
