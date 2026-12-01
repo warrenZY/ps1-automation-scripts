@@ -46,7 +46,7 @@ function Read-SecretFromConsole {
 }
 
 # ---------------------------------------------------------------------
-# Logging & API Response Output (Restrained Palette)
+# Logging & API Response Output
 # ---------------------------------------------------------------------
 function Clear-InlineProgressIfNeeded {
     if ($Script:LineDirty) {
@@ -303,7 +303,7 @@ function Unprotect-LocalSecret {
 }
 
 # ---------------------------------------------------------------------
-# Atomic JSON Store & Daily Cache Pruning
+# Atomic JSON Store
 # ---------------------------------------------------------------------
 function ConvertTo-HashtableDeep {
     param($Object)
@@ -377,20 +377,6 @@ function Save-JsonStore {
         }
     }
     return $false
-}
-
-function Prune-DailyCacheHashtable {
-    param(
-        $Cache,
-        [Parameter(Mandatory = $true)][string]$Today
-    )
-    $ht = if ($Cache -is [hashtable]) { $Cache } else { ConvertTo-HashtableDeep $Cache }
-    if ($ht -isnot [hashtable]) { return @{} }
-
-    foreach ($k in @($ht.Keys)) {
-        if ($k -ne $Today) { $ht.Remove($k) }
-    }
-    return $ht
 }
 
 # ---------------------------------------------------------------------

@@ -4,11 +4,11 @@
     GF2 BBS community automation: login, sign-in, daily tasks, and exchange.
 .NOTES
     Store layout (gf2-tokens.json):
-      gf2-account               = login phone
-      gf2-password              = dpapi:...
-      bbs_community.token       = dpapi:...
-      bbs_community.saved_at    = ISO-8601 timestamp
-      bbs_community.daily_cache = today's sign-in reward (item_name, item_count, day)
+      gf2-account            = login phone
+      gf2-password           = dpapi:...
+      exchange_config        = { "<item_name>": <max_count_per_run> }
+      bbs_community.token    = dpapi:...
+      bbs_community.saved_at = ISO-8601 timestamp
 #>
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -32,8 +32,8 @@ $bbsOrigin  = 'https://gf2-bbs.exiliumgf.com'
 $bbsReferer = 'https://gf2-bbs.exiliumgf.com/'
 $aesKey     = "a86a86^oH`$04r6A1"
 
-# Wishlist: item_name -> max exchanges per run (capped by server quota)
-$exchangeConfig = @{
+# Initialized into gf2-tokens.json when missing (user edits stay in JSON, not this script)
+$defaultExchangeConfig = [ordered]@{
     '情报拼图'   = 2
     '萨狄斯金'   = 1
     '战场报告'   = 1
@@ -59,6 +59,7 @@ $baseHeaders = @{
 
 $tokenStoreFile = Join-Path -Path $scriptDir -ChildPath 'gf2-tokens.json'
 $bbsSlotName    = 'bbs_community'
+$priorityKeys   = @('gf2-account', 'gf2-password', 'exchange_config', $bbsSlotName)
 
 # Runtime state for summary
 $script:commanderInfo        = $null
@@ -71,7 +72,7 @@ $script:exchangeListSnapshot = @()
 $script:exchangeThisRun      = @()
 
 # ---------------------------------------------------------------------
-# Credentials, Token & Sign-in Cache
+# Credentials, Wishlist Config & Token Storage
 # ---------------------------------------------------------------------
 function Get-BbsCredentials {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -116,14 +117,40 @@ function Get-BbsCredentials {
         $store['gf2-password'] = Protect-LocalSecret -PlainText $password
     }
 
+    # Remove legacy daily_cache if present
+    $slot = $store[$bbsSlotName]
+    if ($slot -is [hashtable] -and $slot.ContainsKey('daily_cache')) {
+        $slot.Remove('daily_cache')
+        $store[$bbsSlotName] = $slot
+        $needsSave = $true
+    }
+
     if ($needsSave) {
-        if (-not (Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $bbsSlotName))) {
+        if (-not (Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys)) {
             throw "Failed to save credentials to '$Path'."
         }
-        Write-Log "Creds: encrypted credentials saved to $Path" 'OK'
+        Write-Log "Creds: updated $Path" 'OK'
     }
 
     return @{ Account = $account; Password = $password }
+}
+
+function Get-BbsExchangeConfig {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $store = Read-JsonStore -Path $Path
+    if ($store.ContainsKey('exchange_config') -and $store['exchange_config'] -is [hashtable]) {
+        return $store['exchange_config']
+    }
+
+    $cfg = @{}
+    foreach ($k in $defaultExchangeConfig.Keys) {
+        $cfg[$k] = [int]$defaultExchangeConfig[$k]
+    }
+    $store['exchange_config'] = $defaultExchangeConfig
+    $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
+    Write-Log "Config: initialized default exchange_config in $Path" 'INFO'
+    return $cfg
 }
 
 function Set-BbsToken {
@@ -139,7 +166,7 @@ function Set-BbsToken {
     $state['saved_at'] = (Get-BeijingNow).ToString('o')
     $store[$Slot]      = $state
 
-    $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $Slot)
+    $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
     Write-Log "Token: saved ($Slot)" 'OK'
 }
 
@@ -154,7 +181,7 @@ function Clear-BbsToken {
         $state.Remove('token')
         $state.Remove('saved_at')
         if ($state.Count -eq 0) { $store.Remove($Slot) } else { $store[$Slot] = $state }
-        $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $Slot)
+        $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
         Write-Log "Token: cleared cached token ($Slot)" 'INFO'
     }
 }
@@ -167,37 +194,9 @@ function Clear-BbsCredentials {
         if ($store.ContainsKey($k)) { $store.Remove($k); $changed = $true }
     }
     if ($changed) {
-        $null = Save-JsonStore -Path $Path -Store $store
+        $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
         Write-Log "Creds: cleared rejected credentials from $Path" 'WARN'
     }
-}
-
-function Save-BbsSignInCache {
-    param(
-        [Parameter(Mandatory = $true)][string]$Today,
-        [Parameter(Mandatory = $true)][hashtable]$SignInRecord
-    )
-    $store = Read-JsonStore -Path $tokenStoreFile
-    $state = $store[$bbsSlotName]
-    if ($state -isnot [hashtable]) { $state = @{} }
-
-    $cache = Prune-DailyCacheHashtable -Cache $state['daily_cache'] -Today $Today
-    $cache[$Today]        = @{ sign_in = $SignInRecord }
-    $state['daily_cache'] = $cache
-    $store[$bbsSlotName]  = $state
-    $null = Save-JsonStore -Path $tokenStoreFile -Store $store -PriorityKeys @('gf2-account', 'gf2-password', $bbsSlotName)
-}
-
-function Get-BbsSignInCache {
-    param([Parameter(Mandatory = $true)][string]$Today)
-    $store = Read-JsonStore -Path $tokenStoreFile
-    $state = $store[$bbsSlotName]
-    if ($state -isnot [hashtable]) { return $null }
-    $cache = Prune-DailyCacheHashtable -Cache $state['daily_cache'] -Today $Today
-    if ($cache.ContainsKey($Today) -and $cache[$Today] -is [hashtable]) {
-        return $cache[$Today]['sign_in']
-    }
-    return $null
 }
 
 # ---------------------------------------------------------------------
@@ -465,10 +464,8 @@ function Get-BbsCommanderInfo {
 }
 
 function Invoke-BbsSignIn {
-    param(
-        [Parameter(Mandatory = $true)][string]$Token,
-        [Parameter(Mandatory = $true)][string]$Today
-    )
+    param([Parameter(Mandatory = $true)][string]$Token)
+
     Write-Host ''
     Write-Log 'Sign-in: checking daily status...' 'INFO'
     $respStatus = Invoke-BbsApiRequest -Path '/community/task/sign_in_record' -Method 'POST' -Body '{}' -Token $Token
@@ -476,21 +473,14 @@ function Invoke-BbsSignIn {
 
     $normal = $jsonStatus.data.normal
     if ($normal -and [bool]$normal.today_signed) {
-        $si = Get-BbsSignInCache -Today $Today
-        if ($si -is [hashtable] -and $si['item_name']) {
-            $detail = "$($si['item_name']) x$($si['item_count']) (day $($si['signed_count'])/$($si['total_days']))"
+        $dayInfo = @($normal.days) | Where-Object { [int]$_.day -eq [int]$normal.signed_count } | Select-Object -First 1
+        if ($dayInfo) {
+            $detail = "$($dayInfo.item_name) x$($dayInfo.item_count) (day $($normal.signed_count)/$($normal.total_days))"
             Write-Log "Sign-in: already done today ($detail)" 'SKIP'
             $script:signInSummary = "already ($detail)"
         } else {
-            $dayInfo = @($normal.days) | Where-Object { [int]$_.day -eq [int]$normal.signed_count } | Select-Object -First 1
-            if ($dayInfo) {
-                $detail = "$($dayInfo.item_name) x$($dayInfo.item_count) (day $($normal.signed_count)/$($normal.total_days))"
-                Write-Log "Sign-in: already done today ($detail)" 'SKIP'
-                $script:signInSummary = "already ($detail)"
-            } else {
-                Write-Log "Sign-in: already done today (day $($normal.signed_count)/$($normal.total_days)), skipped" 'SKIP'
-                $script:signInSummary = "already (day $($normal.signed_count)/$($normal.total_days))"
-            }
+            Write-Log "Sign-in: already done today (day $($normal.signed_count)/$($normal.total_days)), skipped" 'SKIP'
+            $script:signInSummary = "already (day $($normal.signed_count)/$($normal.total_days))"
         }
         return
     }
@@ -510,19 +500,10 @@ function Invoke-BbsSignIn {
         $reward = $normal.next_sign_reward
     }
 
-    $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name }  else { 'unknown' }
-    $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }    else { 0 }
-    $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }    else { 0 }
-    $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }      else { 0 }
-
-    $signInRecord = @{
-        item_name    = $itemName
-        item_count   = $itemCount
-        signed_count = $signedCnt
-        total_days   = $totalDays
-        signed_at    = (Get-BeijingNow).ToString('yyyy-MM-dd HH:mm:ss')
-    }
-    Save-BbsSignInCache -Today $Today -SignInRecord $signInRecord
+    $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name } else { 'unknown' }
+    $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }   else { 0 }
+    $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }   else { 0 }
+    $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }     else { 0 }
 
     $detail = "$itemName x$itemCount (day $signedCnt/$totalDays)"
     if ($d.normal_success -eq $false) {
@@ -565,7 +546,6 @@ function Invoke-BbsDailyTasks {
         }
     }
 
-    # Browse & Like
     if ($browseNeeded -eq 0 -and $likeNeeded -eq 0) {
         Write-Log 'Tasks: browse and like already maxed, skipped' 'SKIP'
         $script:browseProgress = "$browseDone/3 (maxed)"
@@ -676,7 +656,6 @@ function Invoke-BbsDailyTasks {
         $script:likeProgress   = if ($likeNeeded -eq 0) { "$likeDone/3 (maxed)" } else { "$likeDone -> $([Math]::Min(3, $likeDone + $likedOk))/3 (unliked: $unlikedOk)" }
     }
 
-    # Share
     Write-Host ''
     if ($shareDone -ge 1) {
         Write-Log "Share: already done ($shareDone/1), skipped" 'SKIP'
@@ -696,7 +675,10 @@ function Invoke-BbsDailyTasks {
 }
 
 function Invoke-BbsDailyExchange {
-    param([Parameter(Mandatory = $true)][string]$Token)
+    param(
+        [Parameter(Mandatory = $true)][string]$Token,
+        [Parameter(Mandatory = $true)][hashtable]$ExchangeConfig
+    )
 
     Write-Host ''
     Write-Log 'Exchange: fetching exchange list...' 'INFO'
@@ -712,7 +694,7 @@ function Invoke-BbsDailyExchange {
 
     foreach ($it in $items) {
         $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
-        $wish   = if ($exchangeConfig.ContainsKey([string]$it.item_name)) { $exchangeConfig[[string]$it.item_name] } else { '-' }
+        $wish   = if ($ExchangeConfig.ContainsKey([string]$it.item_name)) { $ExchangeConfig[[string]$it.item_name] } else { '-' }
         Write-Host ("  - id={0,-3} {1,-8} x{2,-4} cost={3,-4} cycle={4,-6} done={5}/{6} rem={7} wish={8}" -f `
             $it.exchange_id, $it.item_name, $it.item_count, $it.use_score, $it.cycle, `
             $it.exchange_count, $it.max_exchange_count, $remain, $wish)
@@ -726,8 +708,8 @@ function Invoke-BbsDailyExchange {
         $doneCnt = [int]$it.exchange_count
         $remain  = $maxCnt - $doneCnt
 
-        if (-not $exchangeConfig.ContainsKey($name)) { continue }
-        $targetCount = [int]$exchangeConfig[$name]
+        if (-not $ExchangeConfig.ContainsKey($name)) { continue }
+        $targetCount = [int]$ExchangeConfig[$name]
         if ($targetCount -le 0) {
             Write-Log "Exchange: skip '$name' (disabled)" 'SKIP'
             continue
@@ -761,7 +743,7 @@ function Invoke-BbsDailyExchange {
         $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
         $script:exchangeListSnapshot = @($jsonList2.data.list)
         foreach ($it in $script:exchangeListSnapshot) {
-            if ($exchangeConfig.ContainsKey([string]$it.item_name)) {
+            if ($ExchangeConfig.ContainsKey([string]$it.item_name)) {
                 $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
                 Write-Host ("  - {0,-8} done={1}/{2} rem={3}" -f $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
             }
@@ -806,6 +788,7 @@ Write-ScriptBanner -Title 'GF2 BBS Daily Tasks'
 try {
     $today          = Get-BeijingDateString
     $bbsCredentials = Get-BbsCredentials -Path $tokenStoreFile
+    $exchangeConfig = Get-BbsExchangeConfig -Path $tokenStoreFile
     Write-Log ('Creds: ' + (Format-MaskedPhone -PhoneNumber $bbsCredentials.Account)) 'INFO'
 
     $bbsToken = Get-BbsToken -Credentials $bbsCredentials
@@ -814,9 +797,9 @@ try {
         if ($null -eq $script:commanderInfo) {
             $script:commanderInfo = Get-BbsCommanderInfo -Token $bbsToken
         }
-        Invoke-BbsSignIn -Token $bbsToken -Today $today
+        Invoke-BbsSignIn -Token $bbsToken
         Invoke-BbsDailyTasks -Token $bbsToken
-        Invoke-BbsDailyExchange -Token $bbsToken
+        Invoke-BbsDailyExchange -Token $bbsToken -ExchangeConfig $exchangeConfig
     }
 
     $script:todayScore = Get-BbsTodayScoreSummary -Token $bbsToken -Today $today

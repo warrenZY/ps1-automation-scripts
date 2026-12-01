@@ -9,7 +9,7 @@
       {
         "phone": "...",
         "password": "dpapi:...",
-        "checkinRewards": { "yyyy-MM-dd": { "gameId": ["..."] } }
+        "endfield_checkin": { "date": "yyyy-MM-dd", "rewards": ["..."] }
       }
 #>
 
@@ -42,7 +42,6 @@ if (-not $commonPath) {
 
 $Script:WebSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 
-# Web protocol parameters (Platform 3 avoids mobile wtoken checks)
 $Script:Platform  = '3'
 $Script:HmacVName = '1.0.0'
 $Script:AppCode   = '4ca99fa6b56cc2ba'
@@ -107,25 +106,35 @@ function Write-SklandApiResult {
 }
 
 # ---------------------------------------------------------------------
-# Credentials & Check-in Reward Cache
+# Credentials & Flat Endfield Check-in Cache
 # ---------------------------------------------------------------------
-function Get-CachedCheckinAward {
-    param($Rewards, [string]$Today, [int]$GameId)
-    if ($Rewards -isnot [hashtable] -or -not $Rewards.ContainsKey($Today)) { return @() }
-    $day = $Rewards[$Today]
-    if ($day -isnot [hashtable] -or -not $day.ContainsKey([string]$GameId)) { return @() }
-    return @($day[[string]$GameId])
+function Get-EndfieldCheckinCache {
+    param([hashtable]$Store, [string]$Today)
+    $ec = $Store['endfield_checkin']
+    if ($ec -is [hashtable] -and [string]$ec['date'] -eq $Today -and $null -ne $ec['rewards']) {
+        return @($ec['rewards'])
+    }
+    $legacy = $Store['checkinRewards']
+    if ($legacy -is [hashtable] -and $legacy.ContainsKey($Today)) {
+        $day = $legacy[$Today]
+        if ($day -is [hashtable] -and $day.ContainsKey('3')) { return @($day['3']) }
+    }
+    return @()
 }
 
-function Save-CheckinRewardCache {
+function Save-EndfieldCheckinCache {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][hashtable]$Store,
-        [Parameter(Mandatory = $true)][hashtable]$Rewards,
-        [Parameter(Mandatory = $true)][string]$Today
+        [Parameter(Mandatory = $true)][string]$Today,
+        [Parameter(Mandatory = $true)][array]$Rewards
     )
-    $Store['checkinRewards'] = Prune-DailyCacheHashtable -Cache $Rewards -Today $Today
-    $null = Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'checkinRewards')
+    if ($Store.ContainsKey('checkinRewards')) { $Store.Remove('checkinRewards') }
+    $Store['endfield_checkin'] = [ordered]@{
+        date    = $Today
+        rewards = @($Rewards)
+    }
+    $null = Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'endfield_checkin')
 }
 
 function Get-SklandCredentials {
@@ -180,7 +189,7 @@ function Get-SklandCredentials {
     if ($needProtect) { $Store['password'] = Protect-LocalSecret -PlainText $password }
 
     if ($needsSave) {
-        if (Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'checkinRewards')) {
+        if (Save-JsonStore -Path $Path -Store $Store -PriorityKeys @('phone', 'password', 'endfield_checkin')) {
             Write-Log "Creds: encrypted credentials saved to $Path" 'OK'
         }
     }
@@ -792,13 +801,11 @@ function Invoke-MainFlow {
     $boardResults = @{}
     $hasError     = $false
 
-    # 1. Credentials & Cache
+    # 1. Credentials & Flat Endfield Cache
     $store = Read-JsonStore -Path $Script:StoreFile
     $creds = Get-SklandCredentials -Path $Script:StoreFile -Store $store -PhoneOverride $Phone -PasswordOverride $Password
     Write-Log ("Creds: account " + (Format-MaskedPhone -PhoneNumber $creds.Phone)) 'OK'
-
-    $today          = Get-BeijingDateString
-    $checkinRewards = Prune-DailyCacheHashtable -Cache $store['checkinRewards'] -Today $today
+    $today = Get-BeijingDateString
 
     # 2. Shumei DID
     Write-Host ''
@@ -815,7 +822,7 @@ function Invoke-MainFlow {
     } catch {
         if (Test-CredentialErrorMessage -Message $_.Exception.Message) {
             $store.Remove('password')
-            $null = Save-JsonStore -Path $Script:StoreFile -Store $store -PriorityKeys @('phone', 'password', 'checkinRewards')
+            $null = Save-JsonStore -Path $Script:StoreFile -Store $store -PriorityKeys @('phone', 'password', 'endfield_checkin')
             Write-Log 'Creds: auth rejected, cleared stored password.' 'WARN'
         }
         throw
@@ -927,7 +934,6 @@ function Invoke-MainFlow {
         $cancelLikeCount = 0
         $browseDone = 'N/A'; $likeDone = 'N/A'; $shareDone = 'N/A'
 
-        # Board score check-in
         if ($EnableScoreCheckin) {
             $alreadyChecked = $isCheckinMap.ContainsKey([int]$gid) -and $isCheckinMap[[int]$gid]
             if ($alreadyChecked) {
@@ -954,7 +960,6 @@ function Invoke-MainFlow {
             $bStatus = 'disabled'
         }
 
-        # Endfield game attendance
         if ($gid -eq 3) {
             if (-not $EnableGameCheckin) {
                 Write-Log '  Game check-in  : disabled' 'SKIP'
@@ -967,7 +972,7 @@ function Invoke-MainFlow {
                 $checkinA = Invoke-EndfieldGameCheckin -Uid $r3.Uid -RoleId $r3.RoleId -ServerId $r3.ServerId
                 if ($checkinA.Status -eq 'OK') {
                     if ($checkinA.Already) {
-                        $cachedAwards = Get-CachedCheckinAward -Rewards $checkinRewards -Today $today -GameId 3
+                        $cachedAwards = Get-EndfieldCheckinCache -Store $store -Today $today
                         $suffix = if ($cachedAwards.Count -gt 0) { ' (' + ($cachedAwards -join ', ') + ')' } else { '' }
                         Write-Log "  Game check-in  : already done$suffix" 'SKIP'
                         $aStatus = "already$suffix"
@@ -988,12 +993,7 @@ function Invoke-MainFlow {
                         $suffix = if ($awards.Count -gt 0) { ' (' + ($awards -join ', ') + ')' } else { '' }
                         Write-Log "  Game check-in  : OK$suffix" 'OK'
                         $aStatus = "OK$suffix"
-
-                        if (-not $checkinRewards.ContainsKey($today) -or $checkinRewards[$today] -isnot [hashtable]) {
-                            $checkinRewards[$today] = @{}
-                        }
-                        $checkinRewards[$today]['3'] = @($awards)
-                        Save-CheckinRewardCache -Path $Script:StoreFile -Store $store -Rewards $checkinRewards -Today $today
+                        Save-EndfieldCheckinCache -Path $Script:StoreFile -Store $store -Today $today -Rewards $awards
                     }
                 } else {
                     Write-Log "  Game check-in  : FAIL code=$($checkinA.Code) msg=$($checkinA.Message)" 'ERROR'
@@ -1005,7 +1005,6 @@ function Invoke-MainFlow {
             Write-Log '  Game check-in  : N/A' 'SKIP'
         }
 
-        # Daily Tasks
         if ($null -eq $cateId) {
             Write-Log '  Daily tasks    : skipped (missing cateId)' 'WARN'
         } else {

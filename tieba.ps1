@@ -4,9 +4,8 @@
     Baidu Tieba auto check-in.
 .NOTES
     Store layout (tieba-tokens.json):
-      tieba_autosign.bduss       = dpapi:...
-      tieba_autosign.saved_at    = ISO-8601 timestamp
-      tieba_autosign.daily_cache = today's compact check-in stats
+      tieba_autosign.bduss    = dpapi:...
+      tieba_autosign.saved_at = ISO-8601 timestamp
 #>
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -40,7 +39,7 @@ $storeFile = Join-Path -Path $scriptDir -ChildPath 'tieba-tokens.json'
 $storeSlot = 'tieba_autosign'
 
 # ---------------------------------------------------------------------
-# Credentials & Daily Cache
+# Credentials
 # ---------------------------------------------------------------------
 function Get-TiebaBduss {
     param(
@@ -52,8 +51,13 @@ function Get-TiebaBduss {
     if ($state -isnot [hashtable]) { $state = @{} }
 
     $needsSave = $false
-    $unprot    = Unprotect-LocalSecret -StoredValue ([string]$state['bduss']) -SecretLabel 'BDUSS'
-    $bduss     = if (-not $unprot.Corrupted) { $unprot.Value } else { '' }
+    if ($state.ContainsKey('daily_cache')) {
+        $state.Remove('daily_cache')
+        $needsSave = $true
+    }
+
+    $unprot = Unprotect-LocalSecret -StoredValue ([string]$state['bduss']) -SecretLabel 'BDUSS'
+    $bduss  = if (-not $unprot.Corrupted) { $unprot.Value } else { '' }
     if ($unprot.WasPlaintext -and -not [string]::IsNullOrWhiteSpace($bduss)) { $needsSave = $true }
 
     if ([string]::IsNullOrWhiteSpace($bduss)) {
@@ -66,43 +70,20 @@ function Get-TiebaBduss {
         Write-Host ''
         $bduss = (Read-SecretFromConsole -Prompt '  BDUSS (Enter to abort)').Trim()
         if ([string]::IsNullOrWhiteSpace($bduss)) { throw 'Aborted: BDUSS not provided.' }
+        $state['saved_at'] = (Get-BeijingNow).ToString('o')
         $needsSave = $true
+    } elseif ($unprot.WasPlaintext) {
+        $state['saved_at'] = (Get-BeijingNow).ToString('o')
     }
 
     if ($needsSave) {
-        $state['bduss']    = Protect-LocalSecret -PlainText $bduss
-        $state['saved_at'] = (Get-BeijingNow).ToString('o')
-        $store[$Slot]      = $state
+        $state['bduss'] = Protect-LocalSecret -PlainText $bduss
+        $store[$Slot]   = $state
         if (Save-JsonStore -Path $Path -Store $store -PriorityKeys @($Slot)) {
-            Write-Log "Creds: encrypted BDUSS saved to $Path [$Slot]" 'OK'
+            Write-Log "Creds: updated $Path [$Slot]" 'OK'
         }
     }
     return $bduss
-}
-
-function Get-TiebaDailyCache {
-    param([Parameter(Mandatory = $true)][string]$Today)
-    $store = Read-JsonStore -Path $storeFile
-    $state = $store[$storeSlot]
-    if ($state -isnot [hashtable]) { return @{} }
-    $cache = Prune-DailyCacheHashtable -Cache $state['daily_cache'] -Today $Today
-    if ($cache.ContainsKey($Today) -and $cache[$Today] -is [hashtable]) { return $cache[$Today] }
-    return @{}
-}
-
-function Save-TiebaDailyCache {
-    param(
-        [Parameter(Mandatory = $true)][string]$Today,
-        [Parameter(Mandatory = $true)][hashtable]$DayData
-    )
-    $store = Read-JsonStore -Path $storeFile
-    $state = $store[$storeSlot]
-    if ($state -isnot [hashtable]) { $state = @{} }
-    $cache = Prune-DailyCacheHashtable -Cache $state['daily_cache'] -Today $Today
-    $cache[$Today]        = $DayData
-    $state['daily_cache'] = $cache
-    $store[$storeSlot]    = $state
-    $null = Save-JsonStore -Path $storeFile -Store $store -PriorityKeys @($storeSlot)
 }
 
 # ---------------------------------------------------------------------
@@ -316,7 +297,6 @@ $startTime = [DateTime]::UtcNow
 Write-ScriptBanner -Title 'Baidu Tieba Check-in'
 
 try {
-    $today = Get-BeijingDateString
     $bduss = Get-TiebaBduss -Path $storeFile -Slot $storeSlot
     Write-Log ('Creds: BDUSS loaded (' + (Format-MaskedSecret -Text $bduss) + ')') 'INFO'
 
@@ -331,7 +311,6 @@ try {
     $unsigned = @($follow.Unsigned)
     Write-Log "Forums: total=$($follow.TotalCount), signed=$($follow.AlreadySignedCount), unsigned=$($unsigned.Count)" 'INFO'
 
-    $dayCache   = Get-TiebaDailyCache -Today $today
     $runSuccess = 0
     $runAlready = 0
     $runWarned  = 0
@@ -361,31 +340,13 @@ try {
         }
     }
 
-    $todaySignedCount = [int]$dayCache['signed_count'] + $runSuccess
-    $todayBonusTotal  = [int]$dayCache['bonus_total']  + $runBonus
-    $prevMsignUsed    = [bool]$dayCache['msign_used']
-
-    $newDayData = @{
-        msign_used     = ($prevMsignUsed -or $msignRes.Success)
-        msign_info_cnt = [Math]::Max([int]$dayCache['msign_info_cnt'], [int]$msignRes.InfoCount)
-        signed_count   = $todaySignedCount
-        bonus_total    = $todayBonusTotal
-        last_run_at    = (Get-BeijingNow).ToString('yyyy-MM-dd HH:mm:ss')
-    }
-    Save-TiebaDailyCache -Today $today -DayData $newDayData
-
     $currentTotalSigned = $follow.AlreadySignedCount + $runSuccess + $runAlready
 
     Write-SummaryHeader -Title '[SUMMARY] Tieba'
-    Write-Host ("  - Followed    : {0}" -f $follow.TotalCount)
-    Write-Host ("  - Signed Now  : {0}/{1}" -f $currentTotalSigned, $follow.TotalCount)
-    Write-Host ("  - Multi-Sign  : {0}" -f $(if ($msignRes.Success) { "OK (items: $($msignRes.InfoCount))" } else { 'rate-limited -> per-forum' }))
-    Write-Host ("  - This Run    : {0} OK | {1} already | {2} warn | {3} failed" -f $runSuccess, $runAlready, $runWarned, $runFailed)
-    if ($todaySignedCount -gt 0) {
-        Write-Host ("  - Today Cache : {0} forum(s) signed via per-forum, +{1} EXP" -f $todaySignedCount, $todayBonusTotal)
-    } elseif ($newDayData['msign_used']) {
-        Write-Host '  - Today Cache : completed via multi-sign'
-    }
+    Write-Host ("  - Followed   : {0}" -f $follow.TotalCount)
+    Write-Host ("  - Signed Now : {0}/{1}" -f $currentTotalSigned, $follow.TotalCount)
+    Write-Host ("  - Multi-Sign : {0}" -f $(if ($msignRes.Success) { "OK (items: $($msignRes.InfoCount))" } else { 'rate-limited -> per-forum' }))
+    Write-Host ("  - This Run   : {0} OK (+{1} EXP) | {2} already | {3} warn | {4} failed" -f $runSuccess, $runBonus, $runAlready, $runWarned, $runFailed)
     Write-SummaryFooter -StartTime $startTime -HasError ($runFailed -gt 0)
 
     if ($runFailed -gt 0) { exit 1 }
