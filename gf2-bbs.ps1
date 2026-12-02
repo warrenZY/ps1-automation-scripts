@@ -1,11 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    GF2 BBS community automation: login, sign-in, daily tasks, and exchange.
+    GF2 BBS community automation: login, sign-in, repair sign-in, daily tasks, and exchange.
 .NOTES
     Store layout (gf2-tokens.json):
       gf2-account            = login phone
       gf2-password           = dpapi:...
+      enable_repair          = true/false (consume 150 points per action)
       exchange_config        = { "<item_name>": <max_count_per_run> }
       bbs_community.token    = dpapi:...
       bbs_community.saved_at = ISO-8601 timestamp
@@ -27,12 +28,14 @@ if (-not $commonPath) {
 # ---------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------
-$bbsBaseUri = 'https://gf2-bbs-api.exiliumgf.com'
-$bbsOrigin  = 'https://gf2-bbs.exiliumgf.com'
-$bbsReferer = 'https://gf2-bbs.exiliumgf.com/'
-$aesKey     = "a86a86^oH`$04r6A1"
+$bbsBaseUri      = 'https://gf2-bbs-api.exiliumgf.com'
+$bbsOrigin       = 'https://gf2-bbs.exiliumgf.com'
+$bbsReferer      = 'https://gf2-bbs.exiliumgf.com/'
+$aesKey          = "a86a86^oH`$04r6A1"
+$repairScoreCost = 150
 
-# Initialized into gf2-tokens.json when missing (user edits stay in JSON, not this script)
+# Defaults initialized into gf2-tokens.json when missing
+$defaultEnableRepair   = $true
 $defaultExchangeConfig = [ordered]@{
     '情报拼图'   = 2
     '萨狄斯金'   = 1
@@ -59,12 +62,13 @@ $baseHeaders = @{
 
 $tokenStoreFile = Join-Path -Path $scriptDir -ChildPath 'gf2-tokens.json'
 $bbsSlotName    = 'bbs_community'
-$priorityKeys   = @('gf2-account', 'gf2-password', 'exchange_config', $bbsSlotName)
+$priorityKeys   = @('gf2-account', 'gf2-password', 'enable_repair', 'exchange_config', $bbsSlotName)
 
 # Runtime state for summary
 $script:commanderInfo        = $null
 $script:todayScore           = $null
 $script:signInSummary        = 'pending'
+$script:repairSummary        = 'pending'
 $script:browseProgress       = 'N/A'
 $script:likeProgress         = 'N/A'
 $script:shareSummary         = 'N/A'
@@ -72,7 +76,7 @@ $script:exchangeListSnapshot = @()
 $script:exchangeThisRun      = @()
 
 # ---------------------------------------------------------------------
-# Credentials, Wishlist Config & Token Storage
+# Credentials, Config & Token Storage
 # ---------------------------------------------------------------------
 function Get-BbsCredentials {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -117,7 +121,6 @@ function Get-BbsCredentials {
         $store['gf2-password'] = Protect-LocalSecret -PlainText $password
     }
 
-    # Remove legacy daily_cache if present
     $slot = $store[$bbsSlotName]
     if ($slot -is [hashtable] -and $slot.ContainsKey('daily_cache')) {
         $slot.Remove('daily_cache')
@@ -135,22 +138,46 @@ function Get-BbsCredentials {
     return @{ Account = $account; Password = $password }
 }
 
-function Get-BbsExchangeConfig {
+function Get-BbsConfig {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $store = Read-JsonStore -Path $Path
-    if ($store.ContainsKey('exchange_config') -and $store['exchange_config'] -is [hashtable]) {
-        return $store['exchange_config']
+    $store     = Read-JsonStore -Path $Path
+    $needsSave = $false
+
+    if (-not $store.ContainsKey('enable_repair') -or $null -eq $store['enable_repair']) {
+        $store['enable_repair'] = $defaultEnableRepair
+        $needsSave = $true
+        Write-Log "Config: initialized enable_repair=$defaultEnableRepair in $Path" 'INFO'
     }
 
-    $cfg = @{}
-    foreach ($k in $defaultExchangeConfig.Keys) {
-        $cfg[$k] = [int]$defaultExchangeConfig[$k]
+    if (-not $store.ContainsKey('exchange_config') -or -not ($store['exchange_config'] -is [System.Collections.IDictionary])) {
+        $store['exchange_config'] = $defaultExchangeConfig
+        $needsSave = $true
+        Write-Log "Config: initialized exchange_config in $Path" 'INFO'
     }
-    $store['exchange_config'] = $defaultExchangeConfig
-    $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
-    Write-Log "Config: initialized default exchange_config in $Path" 'INFO'
-    return $cfg
+
+    if ($needsSave) {
+        $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
+    }
+
+    $rawRepair = $store['enable_repair']
+    $repairEnabled = if ($rawRepair -is [string]) {
+        $rawRepair.Trim().ToLowerInvariant() -notin @('false', '0', 'no', 'off', '')
+    } else {
+        [bool]$rawRepair
+    }
+
+    $exCfg = @{}
+    if ($store['exchange_config'] -is [System.Collections.IDictionary]) {
+        foreach ($k in $store['exchange_config'].Keys) {
+            $exCfg[[string]$k] = [int]$store['exchange_config'][$k]
+        }
+    }
+
+    return @{
+        EnableRepair   = $repairEnabled
+        ExchangeConfig = $exCfg
+    }
 }
 
 function Set-BbsToken {
@@ -446,7 +473,7 @@ function Invoke-WithTokenRecovery {
 }
 
 # ---------------------------------------------------------------------
-# Business Operations
+# Sign-in & Repair Helpers
 # ---------------------------------------------------------------------
 function Get-BbsCommanderInfo {
     param([Parameter(Mandatory = $true)][string]$Token)
@@ -463,55 +490,189 @@ function Get-BbsCommanderInfo {
     return $json.data.user
 }
 
-function Invoke-BbsSignIn {
+function Get-BbsSignInRecord {
     param([Parameter(Mandatory = $true)][string]$Token)
+    $resp = Invoke-BbsApiRequest -Path '/community/task/sign_in_record' -Method 'POST' -Body '{}' -Token $Token
+    return Assert-Success -Response $resp -Context '(sign_in_record)' -Path '/community/task/sign_in_record'
+}
+
+function Get-CalendarDayNumber {
+    param($NowTimeText)
+    if (-not [string]::IsNullOrWhiteSpace([string]$NowTimeText)) {
+        $dt = [DateTime]::MinValue
+        if ([DateTime]::TryParseExact(([string]$NowTimeText).Trim(), 'yyyy-MM-dd', $null, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) {
+            return $dt.Day
+        }
+    }
+    return (Get-BeijingNow).Day
+}
+
+function Get-UnsignedDaySet {
+    param($Days)
+    $set = @()
+    foreach ($d in @($Days)) {
+        if (-not [bool]$d.is_signed) { $set += [int]$d.day }
+    }
+    return $set
+}
+
+function Find-NewlySignedDayEntry {
+    param(
+        $AfterDays,
+        [int[]]$UnsignedBeforeDays,
+        [switch]$PreferRepair
+    )
+    $candidates = @($AfterDays) | Where-Object {
+        [bool]$_.is_signed -and ($UnsignedBeforeDays -contains [int]$_.day)
+    }
+    if ($PreferRepair) {
+        $rep = $candidates | Where-Object { [bool]$_.is_repair } | Select-Object -First 1
+        if ($rep) { return $rep }
+    }
+    return ($candidates | Select-Object -First 1)
+}
+
+function Invoke-BbsSignInAndRepair {
+    param(
+        [Parameter(Mandatory = $true)][string]$Token,
+        [Parameter(Mandatory = $true)][bool]$AllowRepair
+    )
 
     Write-Host ''
     Write-Log 'Sign-in: checking daily status...' 'INFO'
-    $respStatus = Invoke-BbsApiRequest -Path '/community/task/sign_in_record' -Method 'POST' -Body '{}' -Token $Token
-    $jsonStatus = Assert-Success -Response $respStatus -Context '(sign status)' -Path '/community/task/sign_in_record'
+    $recordJson = Get-BbsSignInRecord -Token $Token
+    $normal     = $recordJson.data.normal
+    $todayDay   = Get-CalendarDayNumber -NowTimeText $recordJson.data.now_time
 
-    $normal = $jsonStatus.data.normal
+    # 1. Normal Daily Sign-in
     if ($normal -and [bool]$normal.today_signed) {
-        $dayInfo = @($normal.days) | Where-Object { [int]$_.day -eq [int]$normal.signed_count } | Select-Object -First 1
+        $dayInfo = @($normal.days) | Where-Object { [int]$_.day -eq $todayDay -and [bool]$_.is_signed } | Select-Object -First 1
+        if (-not $dayInfo) {
+            $dayInfo = @($normal.days) | Where-Object { [bool]$_.is_signed -and (-not [bool]$_.is_repair) } | Select-Object -Last 1
+        }
         if ($dayInfo) {
-            $detail = "$($dayInfo.item_name) x$($dayInfo.item_count) (day $($normal.signed_count)/$($normal.total_days))"
+            $detail = "$($dayInfo.item_name) x$($dayInfo.item_count) (day $($dayInfo.day), total $($normal.signed_count)/$($normal.total_days))"
             Write-Log "Sign-in: already done today ($detail)" 'SKIP'
             $script:signInSummary = "already ($detail)"
         } else {
-            Write-Log "Sign-in: already done today (day $($normal.signed_count)/$($normal.total_days)), skipped" 'SKIP'
-            $script:signInSummary = "already (day $($normal.signed_count)/$($normal.total_days))"
+            Write-Log "Sign-in: already done today ($($normal.signed_count)/$($normal.total_days)), skipped" 'SKIP'
+            $script:signInSummary = "already ($($normal.signed_count)/$($normal.total_days))"
         }
+    } else {
+        $unsignedBefore = if ($normal -and $normal.days) { @(Get-UnsignedDaySet -Days $normal.days) } else { @() }
+
+        Write-Log 'Sign-in: executing...' 'INFO'
+        Start-Sleep -Milliseconds (Get-Random -Minimum 300 -Maximum 600)
+        $respSign = Invoke-BbsApiRequest -Path '/community/task/common_sign_in' -Method 'POST' -Body '{}' -Token $Token
+        $jsonSign = Assert-Success -Response $respSign -Context '(common_sign_in)' -Path '/community/task/common_sign_in'
+
+        $d    = $jsonSign.data
+        $norm = $d.normal
+
+        $reward = $null
+        if ($norm -and $norm.days -and $unsignedBefore.Count -gt 0) {
+            $reward = Find-NewlySignedDayEntry -AfterDays $norm.days -UnsignedBeforeDays $unsignedBefore
+        }
+        if (-not $reward -and $norm -and $norm.days) {
+            $reward = @($norm.days) | Where-Object { [int]$_.day -eq $todayDay -and [bool]$_.is_signed } | Select-Object -First 1
+        }
+        if (-not $reward -and $normal -and $normal.next_sign_reward) {
+            $reward = $normal.next_sign_reward
+        }
+
+        $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name } else { 'unknown' }
+        $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }   else { 0 }
+        $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }   else { 0 }
+        $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }     else { 0 }
+
+        $detail = "$itemName x$itemCount (day $todayDay, total $signedCnt/$totalDays)"
+        if ($d.normal_success -eq $false) {
+            Write-Log "Sign-in: finished with normal_success=false ($detail)" 'WARN'
+            $script:signInSummary = "WARN ($detail)"
+        } else {
+            Write-Log "Sign-in: OK ($detail)" 'OK'
+            $script:signInSummary = "OK ($detail)"
+        }
+
+        # Mimic web refreshRecord after common_sign_in to fetch updated score & repair eligibility
+        Start-Sleep -Milliseconds (Get-Random -Minimum 150 -Maximum 350)
+        $recordJson = Get-BbsSignInRecord -Token $Token
+        $normal     = $recordJson.data.normal
+    }
+
+    # 2. Repair Sign-in (must happen after today's normal sign-in, costs 150 score)
+    Write-Host ''
+    if (-not $AllowRepair) {
+        Write-Log 'Repair: disabled in config, skipped' 'SKIP'
+        $script:repairSummary = 'disabled'
+        return
+    }
+    if (-not $normal) {
+        Write-Log 'Repair: sign-in record unavailable, skipped' 'WARN'
+        $script:repairSummary = 'unavailable'
+        return
+    }
+    if (-not [bool]$normal.today_signed) {
+        Write-Log 'Repair: today normal sign-in not completed, skipped' 'WARN'
+        $script:repairSummary = 'skipped (not signed today)'
+        return
+    }
+    if ([bool]$normal.today_repaired) {
+        $repCount  = [int]$normal.repair_count
+        $repRemain = [int]$normal.repair_remain
+        Write-Log "Repair: already repaired today (used $repCount, remain $repRemain), skipped" 'SKIP'
+        $script:repairSummary = "already today (remain $repRemain)"
+        return
+    }
+    if (-not [bool]$normal.can_repair) {
+        $repRemain = [int]$normal.repair_remain
+        $reason    = if ($repRemain -le 0) { 'no quota left' } else { 'no missed days' }
+        Write-Log "Repair: not needed ($reason), skipped" 'SKIP'
+        $script:repairSummary = "none ($reason)"
         return
     }
 
-    Write-Log 'Sign-in: executing...' 'INFO'
-    Start-Sleep -Milliseconds (Get-Random -Minimum 300 -Maximum 600)
-    $respSign = Invoke-BbsApiRequest -Path '/community/task/common_sign_in' -Method 'POST' -Body '{}' -Token $Token
-    $jsonSign = Assert-Success -Response $respSign -Context '(common_sign_in)' -Path '/community/task/common_sign_in'
-
-    $d    = $jsonSign.data
-    $norm = $d.normal
-    $reward = $null
-    if ($norm -and $norm.days) {
-        $reward = @($norm.days) | Where-Object { [int]$_.day -eq [int]$norm.signed_count } | Select-Object -First 1
-    }
-    if (-not $reward -and $normal -and $normal.next_sign_reward) {
-        $reward = $normal.next_sign_reward
-    }
-
-    $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name } else { 'unknown' }
-    $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }   else { 0 }
-    $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }   else { 0 }
-    $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }     else { 0 }
-
-    $detail = "$itemName x$itemCount (day $signedCnt/$totalDays)"
-    if ($d.normal_success -eq $false) {
-        Write-Log "Sign-in: finished with normal_success=false ($detail)" 'WARN'
-        $script:signInSummary = "WARN ($detail)"
+    $currentScore = if ($null -ne $recordJson.data.score) {
+        [int]$recordJson.data.score
+    } elseif ($script:commanderInfo -and $null -ne $script:commanderInfo.score) {
+        [int]$script:commanderInfo.score
     } else {
-        Write-Log "Sign-in: OK ($detail)" 'OK'
-        $script:signInSummary = "OK ($detail)"
+        0
+    }
+
+    if ($currentScore -lt $repairScoreCost) {
+        Write-Log "Repair: insufficient score ($currentScore < $repairScoreCost), skipped" 'WARN'
+        $script:repairSummary = "skipped (score $currentScore < $repairScoreCost)"
+        return
+    }
+
+    $unsignedBeforeRepair = if ($normal.days) { @(Get-UnsignedDaySet -Days $normal.days) } else { @() }
+
+    Write-Log "Repair: executing (score $currentScore, cost -$repairScoreCost, remain $($normal.repair_remain))..." 'INFO'
+    Start-Sleep -Milliseconds (Get-Random -Minimum 300 -Maximum 600)
+    $respRepair = Invoke-BbsApiRequest -Path '/community/task/sign_in_repair' -Method 'POST' -Body '{}' -Token $Token
+    $null       = Assert-Success -Response $respRepair -Context '(sign_in_repair)' -Path '/community/task/sign_in_repair'
+
+    # Mimic web refreshRecord immediately after sign_in_repair
+    Start-Sleep -Milliseconds (Get-Random -Minimum 150 -Maximum 350)
+    $afterRecord = Get-BbsSignInRecord -Token $Token
+    $afterNormal = $afterRecord.data.normal
+
+    $repairedDay = $null
+    if ($afterNormal -and $afterNormal.days -and $unsignedBeforeRepair.Count -gt 0) {
+        $repairedDay = Find-NewlySignedDayEntry -AfterDays $afterNormal.days -UnsignedBeforeDays $unsignedBeforeRepair -PreferRepair
+    }
+
+    $repRemainAfter = if ($afterNormal -and $null -ne $afterNormal.repair_remain) { [int]$afterNormal.repair_remain } else { [Math]::Max(0, [int]$normal.repair_remain - 1) }
+    $newScore       = if ($null -ne $afterRecord.data.score) { [int]$afterRecord.data.score } else { $currentScore - $repairScoreCost }
+
+    if ($repairedDay) {
+        $repDetail = "day $($repairedDay.day): $($repairedDay.item_name) x$($repairedDay.item_count), -$repairScoreCost score, score=$newScore, remain $repRemainAfter"
+        Write-Log "Repair: OK ($repDetail)" 'OK'
+        $script:repairSummary = "OK (day $($repairedDay.day): $($repairedDay.item_name) x$($repairedDay.item_count), remain $repRemainAfter)"
+    } else {
+        Write-Log "Repair: OK (-$repairScoreCost score, score=$newScore, remain $repRemainAfter)" 'OK'
+        $script:repairSummary = "OK (remain $repRemainAfter)"
     }
 }
 
@@ -788,7 +949,9 @@ Write-ScriptBanner -Title 'GF2 BBS Daily Tasks'
 try {
     $today          = Get-BeijingDateString
     $bbsCredentials = Get-BbsCredentials -Path $tokenStoreFile
-    $exchangeConfig = Get-BbsExchangeConfig -Path $tokenStoreFile
+    $bbsConfig      = Get-BbsConfig -Path $tokenStoreFile
+    $exchangeConfig = $bbsConfig.ExchangeConfig
+
     Write-Log ('Creds: ' + (Format-MaskedPhone -PhoneNumber $bbsCredentials.Account)) 'INFO'
 
     $bbsToken = Get-BbsToken -Credentials $bbsCredentials
@@ -797,7 +960,7 @@ try {
         if ($null -eq $script:commanderInfo) {
             $script:commanderInfo = Get-BbsCommanderInfo -Token $bbsToken
         }
-        Invoke-BbsSignIn -Token $bbsToken
+        Invoke-BbsSignInAndRepair -Token $bbsToken -AllowRepair $bbsConfig.EnableRepair
         Invoke-BbsDailyTasks -Token $bbsToken
         Invoke-BbsDailyExchange -Token $bbsToken -ExchangeConfig $exchangeConfig
     }
@@ -806,6 +969,7 @@ try {
 
     Write-SummaryHeader -Title '[SUMMARY] GF2 BBS'
     Write-Host "  - Sign-in  : $script:signInSummary"
+    Write-Host "  - Repair   : $script:repairSummary"
     Write-Host "  - Browse   : $script:browseProgress"
     Write-Host "  - Like     : $script:likeProgress"
     Write-Host "  - Share    : $script:shareSummary"
