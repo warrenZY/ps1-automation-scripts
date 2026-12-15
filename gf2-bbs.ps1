@@ -1,12 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    GF2 BBS community automation: login, sign-in, repair sign-in, daily tasks, and exchange.
+    GF2 BBS community automation: login, normal & special sign-in, repair sign-in, daily tasks, and exchange.
 .NOTES
     Store layout (gf2-tokens.json):
       gf2-account            = login phone
       gf2-password           = dpapi:...
       enable_repair          = true/false (consume 150 points per action)
+      enable_life_exchange   = true/false (auto-exchange cycle="life" items)
       exchange_config        = { "<item_name>": <max_count_per_run> }
       bbs_community.token    = dpapi:...
       bbs_community.saved_at = ISO-8601 timestamp
@@ -35,8 +36,9 @@ $aesKey          = "a86a86^oH`$04r6A1"
 $repairScoreCost = 150
 
 # Defaults initialized into gf2-tokens.json when missing
-$defaultEnableRepair   = $true
-$defaultExchangeConfig = [ordered]@{
+$defaultEnableRepair       = $true
+$defaultEnableLifeExchange = $true
+$defaultExchangeConfig     = [ordered]@{
     '情报拼图'   = 2
     '萨狄斯金'   = 1
     '战场报告'   = 1
@@ -62,12 +64,13 @@ $baseHeaders = @{
 
 $tokenStoreFile = Join-Path -Path $scriptDir -ChildPath 'gf2-tokens.json'
 $bbsSlotName    = 'bbs_community'
-$priorityKeys   = @('gf2-account', 'gf2-password', 'enable_repair', 'exchange_config', $bbsSlotName)
+$priorityKeys   = @('gf2-account', 'gf2-password', 'enable_repair', 'enable_life_exchange', 'exchange_config', $bbsSlotName)
 
 # Runtime state for summary
 $script:commanderInfo        = $null
 $script:todayScore           = $null
 $script:signInSummary        = 'pending'
+$script:specialSignInSummary = 'none'
 $script:repairSummary        = 'pending'
 $script:browseProgress       = 'N/A'
 $script:likeProgress         = 'N/A'
@@ -78,6 +81,21 @@ $script:exchangeThisRun      = @()
 # ---------------------------------------------------------------------
 # Credentials, Config & Token Storage
 # ---------------------------------------------------------------------
+function ConvertTo-StrictBool {
+    param(
+        $Value,
+        [bool]$Default = $false
+    )
+    if ($null -eq $Value) { return $Default }
+    if ($Value -is [bool]) { return $Value }
+    if ($Value -is [string]) {
+        $norm = $Value.Trim().ToLowerInvariant()
+        if ($norm -in @('true', '1', 'yes', 'on')) { return $true }
+        if ($norm -in @('false', '0', 'no', 'off', '')) { return $false }
+    }
+    return [bool]$Value
+}
+
 function Get-BbsCredentials {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -150,6 +168,12 @@ function Get-BbsConfig {
         Write-Log "Config: initialized enable_repair=$defaultEnableRepair in $Path" 'INFO'
     }
 
+    if (-not $store.ContainsKey('enable_life_exchange') -or $null -eq $store['enable_life_exchange']) {
+        $store['enable_life_exchange'] = $defaultEnableLifeExchange
+        $needsSave = $true
+        Write-Log "Config: initialized enable_life_exchange=$defaultEnableLifeExchange in $Path" 'INFO'
+    }
+
     if (-not $store.ContainsKey('exchange_config') -or -not ($store['exchange_config'] -is [System.Collections.IDictionary])) {
         $store['exchange_config'] = $defaultExchangeConfig
         $needsSave = $true
@@ -160,12 +184,8 @@ function Get-BbsConfig {
         $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
     }
 
-    $rawRepair = $store['enable_repair']
-    $repairEnabled = if ($rawRepair -is [string]) {
-        $rawRepair.Trim().ToLowerInvariant() -notin @('false', '0', 'no', 'off', '')
-    } else {
-        [bool]$rawRepair
-    }
+    $repairEnabled       = ConvertTo-StrictBool -Value $store['enable_repair'] -Default $defaultEnableRepair
+    $lifeExchangeEnabled = ConvertTo-StrictBool -Value $store['enable_life_exchange'] -Default $defaultEnableLifeExchange
 
     $exCfg = @{}
     if ($store['exchange_config'] -is [System.Collections.IDictionary]) {
@@ -175,8 +195,9 @@ function Get-BbsConfig {
     }
 
     return @{
-        EnableRepair   = $repairEnabled
-        ExchangeConfig = $exCfg
+        EnableRepair       = $repairEnabled
+        EnableLifeExchange = $lifeExchangeEnabled
+        ExchangeConfig     = $exCfg
     }
 }
 
@@ -473,7 +494,7 @@ function Invoke-WithTokenRecovery {
 }
 
 # ---------------------------------------------------------------------
-# Sign-in & Repair Helpers
+# Sign-in, Special Sign-in & Repair Helpers
 # ---------------------------------------------------------------------
 function Get-BbsCommanderInfo {
     param([Parameter(Mandatory = $true)][string]$Token)
@@ -513,7 +534,7 @@ function Get-UnsignedDaySet {
     foreach ($d in @($Days)) {
         if (-not [bool]$d.is_signed) { $set += [int]$d.day }
     }
-    return $set
+    return ,$set
 }
 
 function Find-NewlySignedDayEntry {
@@ -532,6 +553,98 @@ function Find-NewlySignedDayEntry {
     return ($candidates | Select-Object -First 1)
 }
 
+function Test-SpecialSignInActive {
+    param($SpecialBlock)
+    if (-not $SpecialBlock -or -not $SpecialBlock.detail) { return $false }
+
+    $nowBeijing = Get-BeijingNow
+    if (-not [string]::IsNullOrWhiteSpace([string]$SpecialBlock.start_time)) {
+        $startDt = [DateTime]::MinValue
+        if ([DateTime]::TryParse([string]$SpecialBlock.start_time, [ref]$startDt) -and $nowBeijing -lt $startDt) {
+            return $false
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$SpecialBlock.end_time)) {
+        $endDt = [DateTime]::MinValue
+        if ([DateTime]::TryParse([string]$SpecialBlock.end_time, [ref]$endDt) -and $nowBeijing -gt $endDt) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-SpecialSignInEntries {
+    param($RecordData)
+    $entries = @()
+    if (-not $RecordData) { return ,$entries }
+
+    # Extensible discovery for special sign-in blocks (currently 'limited' in API)
+    $candidateNames = @('limited')
+    if ($RecordData -is [System.Collections.IDictionary]) {
+        foreach ($k in $RecordData.Keys) {
+            $ks = [string]$k
+            if ($ks -notin @('normal', 'limited', 'now_time', 'recommend', 'score') -and $ks -notmatch '_success$') {
+                $val = $RecordData[$k]
+                if ($val -and ($val.PSObject.Properties.Name -contains 'detail')) {
+                    $candidateNames += $ks
+                }
+            }
+        }
+    } elseif ($RecordData.PSObject) {
+        foreach ($prop in $RecordData.PSObject.Properties) {
+            if ($prop.Name -notin @('normal', 'limited', 'now_time', 'recommend', 'score') -and $prop.Name -notmatch '_success$') {
+                if ($prop.Value -and ($prop.Value.PSObject.Properties.Name -contains 'detail')) {
+                    $candidateNames += $prop.Name
+                }
+            }
+        }
+    }
+
+    foreach ($name in $candidateNames) {
+        $block = $RecordData.$name
+        if (Test-SpecialSignInActive -SpecialBlock $block) {
+            $entries += @{ Key = $name; Block = $block }
+        }
+    }
+    return ,$entries
+}
+
+function Format-SpecialSignInReport {
+    param(
+        $SpecialBlock,
+        [int[]]$UnsignedBeforeDays = @(),
+        $SuccessFlag = $null,
+        [switch]$AlreadyDone
+    )
+    $detail    = $SpecialBlock.detail
+    $signedCnt = if ($null -ne $detail.signed_count) { [int]$detail.signed_count } else { 0 }
+    $totalDays = if ($null -ne $detail.total_days)   { [int]$detail.total_days }   else { 0 }
+
+    $entry = $null
+    if ($detail.days -and $UnsignedBeforeDays.Count -gt 0) {
+        $entry = Find-NewlySignedDayEntry -AfterDays $detail.days -UnsignedBeforeDays $UnsignedBeforeDays
+    }
+    if (-not $entry -and $detail.days) {
+        $entry = @($detail.days) | Where-Object { [bool]$_.is_signed } | Select-Object -Last 1
+    }
+
+    if ($entry) {
+        $rewardName  = if ($entry.item_name) { [string]$entry.item_name } else { 'unknown' }
+        $rewardCount = if ($null -ne $entry.item_count) { [int]$entry.item_count } else { 0 }
+        $desc = "$rewardName x$rewardCount (day $($entry.day), total $signedCnt/$totalDays)"
+    } else {
+        $desc = "total $signedCnt/$totalDays"
+    }
+
+    if ($AlreadyDone) {
+        return @{ Level = 'SKIP'; Summary = "already ($desc)"; Message = "Special sign-in: already done today ($desc)" }
+    }
+    if ($SuccessFlag -eq $false) {
+        return @{ Level = 'WARN'; Summary = "WARN ($desc)"; Message = "Special sign-in: finished with success=false ($desc)" }
+    }
+    return @{ Level = 'OK'; Summary = "OK ($desc)"; Message = "Special sign-in: OK ($desc)" }
+}
+
 function Invoke-BbsSignInAndRepair {
     param(
         [Parameter(Mandatory = $true)][string]$Token,
@@ -539,13 +652,20 @@ function Invoke-BbsSignInAndRepair {
     )
 
     Write-Host ''
-    Write-Log 'Sign-in: checking daily status...' 'INFO'
-    $recordJson = Get-BbsSignInRecord -Token $Token
-    $normal     = $recordJson.data.normal
-    $todayDay   = Get-CalendarDayNumber -NowTimeText $recordJson.data.now_time
+    Write-Log 'Sign-in: checking daily and special status...' 'INFO'
+    $recordJson      = Get-BbsSignInRecord -Token $Token
+    $normal          = $recordJson.data.normal
+    $todayDay        = Get-CalendarDayNumber -NowTimeText $recordJson.data.now_time
+    $specialEntries  = @(Get-SpecialSignInEntries -RecordData $recordJson.data)
+    $specialUnsigned = @{}
+    foreach ($sp in $specialEntries) {
+        $specialUnsigned[$sp.Key] = @(Get-UnsignedDaySet -Days $sp.Block.detail.days)
+    }
 
-    # 1. Normal Daily Sign-in
-    if ($normal -and [bool]$normal.today_signed) {
+    $normalAlready  = ($normal -and [bool]$normal.today_signed)
+    $specialPending = @($specialEntries | Where-Object { -not [bool]$_.Block.detail.today_signed }).Count -gt 0
+
+    if ($normalAlready -and (-not $specialPending)) {
         $dayInfo = @($normal.days) | Where-Object { [int]$_.day -eq $todayDay -and [bool]$_.is_signed } | Select-Object -First 1
         if (-not $dayInfo) {
             $dayInfo = @($normal.days) | Where-Object { [bool]$_.is_signed -and (-not [bool]$_.is_repair) } | Select-Object -Last 1
@@ -558,10 +678,22 @@ function Invoke-BbsSignInAndRepair {
             Write-Log "Sign-in: already done today ($($normal.signed_count)/$($normal.total_days)), skipped" 'SKIP'
             $script:signInSummary = "already ($($normal.signed_count)/$($normal.total_days))"
         }
+
+        if ($specialEntries.Count -gt 0) {
+            $spParts = @()
+            foreach ($sp in $specialEntries) {
+                $rep = Format-SpecialSignInReport -SpecialBlock $sp.Block -AlreadyDone
+                Write-Log $rep.Message $rep.Level
+                $spParts += $rep.Summary
+            }
+            $script:specialSignInSummary = $spParts -join '; '
+        } else {
+            $script:specialSignInSummary = 'none'
+        }
     } else {
         $unsignedBefore = if ($normal -and $normal.days) { @(Get-UnsignedDaySet -Days $normal.days) } else { @() }
 
-        Write-Log 'Sign-in: executing...' 'INFO'
+        Write-Log 'Sign-in: executing common sign-in (normal & active special)...' 'INFO'
         Start-Sleep -Milliseconds (Get-Random -Minimum 300 -Maximum 600)
         $respSign = Invoke-BbsApiRequest -Path '/community/task/common_sign_in' -Method 'POST' -Body '{}' -Token $Token
         $jsonSign = Assert-Success -Response $respSign -Context '(common_sign_in)' -Path '/community/task/common_sign_in'
@@ -569,29 +701,61 @@ function Invoke-BbsSignInAndRepair {
         $d    = $jsonSign.data
         $norm = $d.normal
 
-        $reward = $null
-        if ($norm -and $norm.days -and $unsignedBefore.Count -gt 0) {
-            $reward = Find-NewlySignedDayEntry -AfterDays $norm.days -UnsignedBeforeDays $unsignedBefore
-        }
-        if (-not $reward -and $norm -and $norm.days) {
-            $reward = @($norm.days) | Where-Object { [int]$_.day -eq $todayDay -and [bool]$_.is_signed } | Select-Object -First 1
-        }
-        if (-not $reward -and $normal -and $normal.next_sign_reward) {
-            $reward = $normal.next_sign_reward
-        }
-
-        $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name } else { 'unknown' }
-        $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }   else { 0 }
-        $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }   else { 0 }
-        $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }     else { 0 }
-
-        $detail = "$itemName x$itemCount (day $todayDay, total $signedCnt/$totalDays)"
-        if ($d.normal_success -eq $false) {
-            Write-Log "Sign-in: finished with normal_success=false ($detail)" 'WARN'
-            $script:signInSummary = "WARN ($detail)"
+        if ($normalAlready) {
+            $dayInfo = @($norm.days) | Where-Object { [int]$_.day -eq $todayDay -and [bool]$_.is_signed } | Select-Object -First 1
+            if ($dayInfo) {
+                $detail = "$($dayInfo.item_name) x$($dayInfo.item_count) (day $($dayInfo.day), total $($norm.signed_count)/$($norm.total_days))"
+                Write-Log "Sign-in: already done today ($detail)" 'SKIP'
+                $script:signInSummary = "already ($detail)"
+            } else {
+                Write-Log "Sign-in: already done today ($($norm.signed_count)/$($norm.total_days)), skipped" 'SKIP'
+                $script:signInSummary = "already ($($norm.signed_count)/$($norm.total_days))"
+            }
         } else {
-            Write-Log "Sign-in: OK ($detail)" 'OK'
-            $script:signInSummary = "OK ($detail)"
+            $reward = $null
+            if ($norm -and $norm.days -and $unsignedBefore.Count -gt 0) {
+                $reward = Find-NewlySignedDayEntry -AfterDays $norm.days -UnsignedBeforeDays $unsignedBefore
+            }
+            if (-not $reward -and $norm -and $norm.days) {
+                $reward = @($norm.days) | Where-Object { [int]$_.day -eq $todayDay -and [bool]$_.is_signed } | Select-Object -First 1
+            }
+            if (-not $reward -and $norm -and $norm.next_sign_reward) {
+                $reward = $norm.next_sign_reward
+            }
+
+            $itemName  = if ($reward -and $reward.item_name)            { [string]$reward.item_name } else { 'unknown' }
+            $itemCount = if ($reward -and $null -ne $reward.item_count) { [int]$reward.item_count }   else { 0 }
+            $signedCnt = if ($norm -and $null -ne $norm.signed_count)   { [int]$norm.signed_count }   else { 0 }
+            $totalDays = if ($norm -and $null -ne $norm.total_days)     { [int]$norm.total_days }     else { 0 }
+
+            $detail = "$itemName x$itemCount (day $todayDay, total $signedCnt/$totalDays)"
+            if ($d.normal_success -eq $false) {
+                Write-Log "Sign-in: finished with normal_success=false ($detail)" 'WARN'
+                $script:signInSummary = "WARN ($detail)"
+            } else {
+                Write-Log "Sign-in: OK ($detail)" 'OK'
+                $script:signInSummary = "OK ($detail)"
+            }
+        }
+
+        $afterSpecials = @(Get-SpecialSignInEntries -RecordData $d)
+        if ($afterSpecials.Count -gt 0) {
+            $spParts = @()
+            foreach ($sp in $afterSpecials) {
+                $beforeDays = if ($specialUnsigned.ContainsKey($sp.Key)) { $specialUnsigned[$sp.Key] } else { @() }
+                $flagProp   = "$($sp.Key)_success"
+                $flagVal    = if ($d.PSObject.Properties.Name -contains $flagProp) { $d.$flagProp } else { $null }
+                $wasSigned  = $false
+                foreach ($orig in $specialEntries) {
+                    if ($orig.Key -eq $sp.Key) { $wasSigned = [bool]$orig.Block.detail.today_signed; break }
+                }
+                $rep = Format-SpecialSignInReport -SpecialBlock $sp.Block -UnsignedBeforeDays $beforeDays -SuccessFlag $flagVal -AlreadyDone:$wasSigned
+                Write-Log $rep.Message $rep.Level
+                $spParts += $rep.Summary
+            }
+            $script:specialSignInSummary = $spParts -join '; '
+        } else {
+            $script:specialSignInSummary = 'none'
         }
 
         # Mimic web refreshRecord after common_sign_in to fetch updated score & repair eligibility
@@ -838,7 +1002,8 @@ function Invoke-BbsDailyTasks {
 function Invoke-BbsDailyExchange {
     param(
         [Parameter(Mandatory = $true)][string]$Token,
-        [Parameter(Mandatory = $true)][hashtable]$ExchangeConfig
+        [Parameter(Mandatory = $true)][hashtable]$ExchangeConfig,
+        [Parameter(Mandatory = $true)][bool]$EnableLifeExchange
     )
 
     Write-Host ''
@@ -855,7 +1020,14 @@ function Invoke-BbsDailyExchange {
 
     foreach ($it in $items) {
         $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
-        $wish   = if ($ExchangeConfig.ContainsKey([string]$it.item_name)) { $ExchangeConfig[[string]$it.item_name] } else { '-' }
+        $isLife = ([string]$it.cycle).ToLowerInvariant() -eq 'life'
+        $wish   = if ($isLife) {
+            if ($EnableLifeExchange) { 'life' } else { 'life(off)' }
+        } elseif ($ExchangeConfig.ContainsKey([string]$it.item_name)) {
+            $ExchangeConfig[[string]$it.item_name]
+        } else {
+            '-'
+        }
         Write-Host ("  - id={0,-3} {1,-8} x{2,-4} cost={3,-4} cycle={4,-6} done={5}/{6} rem={7} wish={8}" -f `
             $it.exchange_id, $it.item_name, $it.item_count, $it.use_score, $it.cycle, `
             $it.exchange_count, $it.max_exchange_count, $remain, $wish)
@@ -865,23 +1037,36 @@ function Invoke-BbsDailyExchange {
     foreach ($it in $items) {
         $id      = [int]$it.exchange_id
         $name    = [string]$it.item_name
+        $cycle   = ([string]$it.cycle).ToLowerInvariant()
         $maxCnt  = [int]$it.max_exchange_count
         $doneCnt = [int]$it.exchange_count
         $remain  = $maxCnt - $doneCnt
 
-        if (-not $ExchangeConfig.ContainsKey($name)) { continue }
-        $targetCount = [int]$ExchangeConfig[$name]
-        if ($targetCount -le 0) {
-            Write-Log "Exchange: skip '$name' (disabled)" 'SKIP'
-            continue
+        if ($cycle -eq 'life') {
+            if (-not $EnableLifeExchange) {
+                Write-Log "Exchange: skip life item '$name' (enable_life_exchange=false)" 'SKIP'
+                continue
+            }
+            if ($remain -le 0) {
+                Write-Log "Exchange: skip life item '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
+                continue
+            }
+            $toExchange = $remain
+            Write-Log "Exchange: life item '$name' x$toExchange (rem $remain)" 'INFO'
+        } else {
+            if (-not $ExchangeConfig.ContainsKey($name)) { continue }
+            $targetCount = [int]$ExchangeConfig[$name]
+            if ($targetCount -le 0) {
+                Write-Log "Exchange: skip '$name' (disabled)" 'SKIP'
+                continue
+            }
+            if ($remain -le 0) {
+                Write-Log "Exchange: skip '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
+                continue
+            }
+            $toExchange = [Math]::Min($targetCount, $remain)
+            Write-Log "Exchange: '$name' x$toExchange (wish $targetCount, rem $remain)" 'INFO'
         }
-        if ($remain -le 0) {
-            Write-Log "Exchange: skip '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
-            continue
-        }
-
-        $toExchange = [Math]::Min($targetCount, $remain)
-        Write-Log "Exchange: '$name' x$toExchange (wish $targetCount, rem $remain)" 'INFO'
 
         $okTimes = 0
         for ($i = 1; $i -le $toExchange; $i++) {
@@ -904,7 +1089,8 @@ function Invoke-BbsDailyExchange {
         $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
         $script:exchangeListSnapshot = @($jsonList2.data.list)
         foreach ($it in $script:exchangeListSnapshot) {
-            if ($ExchangeConfig.ContainsKey([string]$it.item_name)) {
+            $isLife = ([string]$it.cycle).ToLowerInvariant() -eq 'life'
+            if ($ExchangeConfig.ContainsKey([string]$it.item_name) -or ($isLife -and $EnableLifeExchange)) {
                 $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
                 Write-Host ("  - {0,-8} done={1}/{2} rem={3}" -f $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
             }
@@ -962,13 +1148,14 @@ try {
         }
         Invoke-BbsSignInAndRepair -Token $bbsToken -AllowRepair $bbsConfig.EnableRepair
         Invoke-BbsDailyTasks -Token $bbsToken
-        Invoke-BbsDailyExchange -Token $bbsToken -ExchangeConfig $exchangeConfig
+        Invoke-BbsDailyExchange -Token $bbsToken -ExchangeConfig $exchangeConfig -EnableLifeExchange $bbsConfig.EnableLifeExchange
     }
 
     $script:todayScore = Get-BbsTodayScoreSummary -Token $bbsToken -Today $today
 
     Write-SummaryHeader -Title '[SUMMARY] GF2 BBS'
     Write-Host "  - Sign-in  : $script:signInSummary"
+    Write-Host "  - Special  : $script:specialSignInSummary"
     Write-Host "  - Repair   : $script:repairSummary"
     Write-Host "  - Browse   : $script:browseProgress"
     Write-Host "  - Like     : $script:likeProgress"
@@ -976,7 +1163,9 @@ try {
     if ($script:exchangeThisRun.Count -gt 0) {
         Write-Host ("  - Exchange : " + ($script:exchangeThisRun -join ', '))
     } elseif ($script:exchangeListSnapshot.Count -gt 0) {
-        $quotaDesc = ($script:exchangeListSnapshot | Where-Object { $exchangeConfig.ContainsKey([string]$_.item_name) } | ForEach-Object {
+        $quotaDesc = ($script:exchangeListSnapshot | Where-Object {
+            $exchangeConfig.ContainsKey([string]$_.item_name) -or (([string]$_.cycle).ToLowerInvariant() -eq 'life' -and $bbsConfig.EnableLifeExchange)
+        } | ForEach-Object {
             "$($_.item_name) $($_.exchange_count)/$($_.max_exchange_count)"
         }) -join ', '
         Write-Host "  - Exchange : $quotaDesc"
