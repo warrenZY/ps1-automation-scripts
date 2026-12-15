@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     GF2 BBS community automation: login, sign-in, repair sign-in, daily tasks, and exchange.
