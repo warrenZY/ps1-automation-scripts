@@ -6,6 +6,7 @@
     Store layout (yisuyun-tokens.json):
       server        = custom server URL (optional)
       cached_server = auto-probed working server URL (cached)
+      proxy         = optional HTTP proxy URL, e.g. "http://127.0.0.1:7891" ("" = system default)
       account       = login email
       password      = dpapi:...
       accounts      = per-account status, role, type, gained/remaining traffic
@@ -40,10 +41,10 @@ $baseHeaders = @{
 }
 
 $storeFile    = Join-Path -Path $scriptDir -ChildPath 'yisuyun-tokens.json'
-$priorityKeys = @('server', 'cached_server', 'account', 'password', 'accounts')
+$priorityKeys = @('server', 'cached_server', 'proxy', 'account', 'password', 'accounts')
 
 # ---------------------------------------------------------------------
-# Credentials & Server Probing
+# Credentials, Proxy & Server Probing
 # ---------------------------------------------------------------------
 function ConvertTo-FormBody {
     param([Parameter(Mandatory = $true)][hashtable]$Data)
@@ -54,6 +55,12 @@ function ConvertTo-FormBody {
         $pairs += "$ek=$ev"
     }
     return ($pairs -join '&')
+}
+
+function Get-ProxyParams {
+    param([AllowNull()][string]$ProxyUrl)
+    if ([string]::IsNullOrWhiteSpace($ProxyUrl)) { return @{} }
+    return @{ Proxy = $ProxyUrl.Trim() }
 }
 
 function Get-AccountCredentials {
@@ -70,6 +77,11 @@ function Get-AccountCredentials {
     if ($unprot.WasPlaintext -and -not [string]::IsNullOrEmpty($password)) {
         $needProtect = $true
         $needsSave   = $true
+    }
+
+    if (-not $Store.ContainsKey('proxy') -or $null -eq $Store['proxy']) {
+        $Store['proxy'] = ''
+        $needsSave      = $true
     }
 
     $missing = @()
@@ -92,24 +104,38 @@ function Get-AccountCredentials {
         $needsSave   = $true
     }
 
-    if ([string]$Store['account'] -ne $account) { $Store['account'] = $account; $needsSave = $true }
-    if ($needProtect) { $Store['password'] = Protect-LocalSecret -PlainText $password }
+    if ([string]$Store['account'] -ne $account) {
+        $Store['account'] = $account
+        $needsSave        = $true
+    }
+    if ($needProtect) {
+        $Store['password'] = Protect-LocalSecret -PlainText $password
+    }
 
     if ($needsSave) {
         if (Save-JsonStore -Path $Path -Store $Store -PriorityKeys $priorityKeys) {
-            Write-Log "Creds: encrypted credentials saved to $Path" 'OK'
+            Write-Log "Creds: updated $Path" 'OK'
         }
     }
-    return @{ Account = $account; Password = $password }
+    return @{
+        Account  = $account
+        Password = $password
+        Proxy    = [string]$Store['proxy']
+    }
 }
 
 function Test-ServerReachable {
-    param([Parameter(Mandatory = $true)][string]$Url)
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [AllowNull()][string]$ProxyUrl = ''
+    )
+    $proxyParams = Get-ProxyParams -ProxyUrl $ProxyUrl
     try {
-        $null = Invoke-WebRequest -Uri $Url -Method Get -Headers $baseHeaders -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
+        $null = Invoke-WebRequest -Uri $Url -Method Get -Headers $baseHeaders -TimeoutSec 12 -UseBasicParsing @proxyParams -ErrorAction Stop
         return $true
     } catch {
         if ($_.Exception.Response) { return $true }
+        Write-Log "Server: unreachable $Url ($($_.Exception.Message))" 'WARN'
     }
     return $false
 }
@@ -117,13 +143,17 @@ function Test-ServerReachable {
 function Get-ServerUrl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Store
+        [Parameter(Mandatory = $true)][hashtable]$Store,
+        [AllowNull()][string]$ProxyUrl = ''
     )
+    $tested = @{}
+
     $custom = [string]$Store['server']
     if (-not [string]::IsNullOrWhiteSpace($custom)) {
         if (-not ($custom -match '^https?://')) { $custom = "https://$custom" }
         $custom = $custom.TrimEnd('/')
-        if (Test-ServerReachable -Url $custom) {
+        $tested[$custom] = $true
+        if (Test-ServerReachable -Url $custom -ProxyUrl $ProxyUrl) {
             Write-Log "Server: using custom server $custom" 'INFO'
             return $custom
         }
@@ -133,22 +163,26 @@ function Get-ServerUrl {
     $cachedServer = [string]$Store['cached_server']
     if (-not [string]::IsNullOrWhiteSpace($cachedServer)) {
         $cachedServer = $cachedServer.TrimEnd('/')
-        if (Test-ServerReachable -Url $cachedServer) {
-            Write-Log "Server: using cached server $cachedServer" 'OK'
-            return $cachedServer
+        if (-not $tested.ContainsKey($cachedServer)) {
+            $tested[$cachedServer] = $true
+            if (Test-ServerReachable -Url $cachedServer -ProxyUrl $ProxyUrl) {
+                Write-Log "Server: using cached server $cachedServer" 'OK'
+                return $cachedServer
+            }
+            Write-Log "Server: cached server '$cachedServer' unreachable, probing defaults..." 'WARN'
         }
-        Write-Log "Server: cached server '$cachedServer' unreachable, probing defaults..." 'WARN'
     }
 
     foreach ($s in $defaultServers) {
+        if ($tested.ContainsKey($s)) { continue }
+        $tested[$s] = $true
         Write-Log "Server: probing $s ..." 'INFO'
-        if (Test-ServerReachable -Url $s) {
+        if (Test-ServerReachable -Url $s -ProxyUrl $ProxyUrl) {
             Write-Log "Server: reachable $s" 'OK'
             $Store['cached_server'] = $s
             $null = Save-JsonStore -Path $Path -Store $Store -PriorityKeys $priorityKeys
             return $s
         }
-        Write-Log "Server: unreachable $s" 'WARN'
     }
 
     if (-not (Test-IsInteractiveSession)) {
@@ -161,7 +195,7 @@ function Get-ServerUrl {
         $inputUrl = $inputUrl.Trim().TrimEnd('/')
         if ($inputUrl -notmatch '^https?://') { $inputUrl = "https://$inputUrl" }
 
-        if (Test-ServerReachable -Url $inputUrl) {
+        if (Test-ServerReachable -Url $inputUrl -ProxyUrl $ProxyUrl) {
             $Store['server'] = $inputUrl
             $null = Save-JsonStore -Path $Path -Store $Store -PriorityKeys $priorityKeys
             Write-Log "Server: saved custom server '$inputUrl'" 'OK'
@@ -179,7 +213,8 @@ function Invoke-YsyLogin {
         [Parameter(Mandatory = $true)][string]$BaseUri,
         [Parameter(Mandatory = $true)][string]$Account,
         [Parameter(Mandatory = $true)][string]$Password,
-        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session
+        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session,
+        [AllowNull()][string]$ProxyUrl = ''
     )
     $uri  = "$BaseUri/auth/login"
     $body = ConvertTo-FormBody -Data @{
@@ -194,11 +229,12 @@ function Invoke-YsyLogin {
     $headers['accept']           = 'application/json, text/javascript, */*; q=0.01'
     $headers['origin']           = $BaseUri
     $headers['referer']          = "$BaseUri/auth/login"
+    $proxyParams = Get-ProxyParams -ProxyUrl $ProxyUrl
 
     Write-Log "POST $uri" 'REQUEST'
     try {
         $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session -Headers $headers -Body $body `
-            -ContentType 'application/x-www-form-urlencoded; charset=UTF-8' -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+            -ContentType 'application/x-www-form-urlencoded; charset=UTF-8' -UseBasicParsing -TimeoutSec 30 @proxyParams -ErrorAction Stop
     } catch {
         $errInfo = Read-HttpErrorResponse -Exception $_.Exception
         if ($errInfo.StatusCode -gt 0) {
@@ -224,13 +260,15 @@ function Invoke-YsyLogin {
 function Get-YsyAccounts {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
-        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session
+        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session,
+        [AllowNull()][string]$ProxyUrl = ''
     )
-    $uri = "$BaseUri/user/accounts"
+    $uri         = "$BaseUri/user/accounts"
+    $proxyParams = Get-ProxyParams -ProxyUrl $ProxyUrl
     Write-Log "GET $uri" 'REQUEST'
 
     try {
-        $resp = Invoke-WebRequest -Uri $uri -Method Get -WebSession $Session -Headers $baseHeaders -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        $resp = Invoke-WebRequest -Uri $uri -Method Get -WebSession $Session -Headers $baseHeaders -UseBasicParsing -TimeoutSec 30 @proxyParams -ErrorAction Stop
     } catch {
         $errInfo = Read-HttpErrorResponse -Exception $_.Exception
         if ($errInfo.StatusCode -gt 0) {
@@ -248,7 +286,7 @@ function Get-YsyAccounts {
         $email   = $m.Groups[1].Value
         $content = $m.Groups[2].Value
         $tag     = [regex]::Match($content, '<span[^>]*class="card-tag[^"]*"[^>]*>([^<]+)</span>')
-        $type    = if ($tag.Success) { $tag.Groups[1].Value.Trim() } else { 'Œ¥÷™' }
+        $type    = if ($tag.Success) { $tag.Groups[1].Value.Trim() } else { 'Êú™Áü•' }
         $accounts += [PSCustomObject]@{ Email = $email; Type = $type }
     }
     return $accounts
@@ -258,7 +296,8 @@ function Invoke-YsyRedirect {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
         [Parameter(Mandatory = $true)][string]$Email,
-        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session
+        [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session,
+        [AllowNull()][string]$ProxyUrl = ''
     )
     $uri  = "$BaseUri/user/redirect"
     $body = ConvertTo-FormBody -Data @{ email = $Email }
@@ -266,11 +305,12 @@ function Invoke-YsyRedirect {
     $headers = $baseHeaders.Clone()
     $headers['origin']  = $BaseUri
     $headers['referer'] = "$BaseUri/user/accounts"
+    $proxyParams = Get-ProxyParams -ProxyUrl $ProxyUrl
 
     Write-Log "POST $uri (email=$Email)" 'REQUEST'
     try {
         $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session -Headers $headers -Body $body `
-            -ContentType 'application/x-www-form-urlencoded; charset=UTF-8' -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 30 -ErrorAction Stop
+            -ContentType 'application/x-www-form-urlencoded; charset=UTF-8' -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 30 @proxyParams -ErrorAction Stop
     } catch {
         $errInfo = Read-HttpErrorResponse -Exception $_.Exception
         if ($errInfo.StatusCode -gt 0) {
@@ -320,7 +360,8 @@ function Invoke-YsyCheckin {
     param(
         [Parameter(Mandatory = $true)][string]$BaseUri,
         [Parameter(Mandatory = $true)][Microsoft.PowerShell.Commands.WebRequestSession]$Session,
-        [string]$FallbackTraffic = ''
+        [string]$FallbackTraffic = '',
+        [AllowNull()][string]$ProxyUrl = ''
     )
     $uri = "$BaseUri/user/checkin"
     $headers = $baseHeaders.Clone()
@@ -328,11 +369,12 @@ function Invoke-YsyCheckin {
     $headers['accept']           = 'application/json, text/javascript, */*; q=0.01'
     $headers['origin']           = $BaseUri
     $headers['referer']          = "$BaseUri/user"
+    $proxyParams = Get-ProxyParams -ProxyUrl $ProxyUrl
 
     Write-Log "POST $uri" 'REQUEST'
     try {
         $resp = Invoke-WebRequest -Uri $uri -Method Post -WebSession $Session -Headers $headers -Body '' `
-            -ContentType 'application/x-www-form-urlencoded; charset=UTF-8' -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+            -ContentType 'application/x-www-form-urlencoded; charset=UTF-8' -UseBasicParsing -TimeoutSec 30 @proxyParams -ErrorAction Stop
     } catch {
         $errInfo = Read-HttpErrorResponse -Exception $_.Exception
         $errMsg  = $_.Exception.Message
@@ -350,7 +392,7 @@ function Invoke-YsyCheckin {
     $ret  = if ($null -ne $json.ret) { [int]$json.ret } else { $null }
     $msg  = if ($json.msg) { [string]$json.msg } else { '' }
 
-    $lvl = if ($ret -eq 1) { 'OK' } elseif ($msg -match '«©µΩ.*π˝') { 'SKIP' } else { 'ERROR' }
+    $lvl = if ($ret -eq 1) { 'OK' } elseif ($msg -match 'Á≠æÂà∞.*Ëøá') { 'SKIP' } else { 'ERROR' }
     Show-ApiResponse -UrlOrPath $uri -StatusCode ([int]$resp.StatusCode) -ApiCode $ret -Content $text -Level $lvl -MaxBodyLength 600
 
     $remaining = if ($json.trafficInfo -and $json.trafficInfo.unUsedTraffic) {
@@ -360,7 +402,7 @@ function Invoke-YsyCheckin {
     }
 
     $gained = ''
-    if ($msg -match '(?i)ªÒµ√[¡À]?\s*([0-9.]+\s*(?:KB|MB|GB|TB))') { $gained = $matches[1] }
+    if ($msg -match '(?i)Ëé∑Âæó[‰∫Ü]?\s*([0-9.]+\s*(?:KB|MB|GB|TB))') { $gained = $matches[1] }
 
     $todayGained = ''
     if ($json.trafficInfo) {
@@ -374,7 +416,7 @@ function Invoke-YsyCheckin {
         if ([string]::IsNullOrWhiteSpace($gained)) { $gained = $todayGained }
         return [PSCustomObject]@{ Status = 'success'; Message = $msg; Gained = $gained; Remaining = $remaining }
     }
-    if ($msg -match '«©µΩ.*π˝') {
+    if ($msg -match 'Á≠æÂà∞.*Ëøá') {
         return [PSCustomObject]@{ Status = 'already'; Message = 'Already signed in today'; Gained = $todayGained; Remaining = $remaining }
     }
     return [PSCustomObject]@{ Status = 'error'; Message = $msg; Gained = ''; Remaining = $remaining }
@@ -387,16 +429,20 @@ $startTime = [DateTime]::UtcNow
 Write-ScriptBanner -Title 'Yisuyun Auto Check-in'
 
 try {
-    $store  = Read-JsonStore -Path $storeFile
-    $creds  = Get-AccountCredentials -Path $storeFile -Store $store
-    $server = Get-ServerUrl -Path $storeFile -Store $store
+    $store    = Read-JsonStore -Path $storeFile
+    $creds    = Get-AccountCredentials -Path $storeFile -Store $store
+    $proxyUrl = $creds.Proxy
+    if (-not [string]::IsNullOrWhiteSpace($proxyUrl)) {
+        Write-Log "Proxy: using $proxyUrl" 'INFO'
+    }
+    $server = Get-ServerUrl -Path $storeFile -Store $store -ProxyUrl $proxyUrl
 
     Write-Host ''
     $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     try {
-        Invoke-YsyLogin -BaseUri $server -Account $creds.Account -Password $creds.Password -Session $session
+        Invoke-YsyLogin -BaseUri $server -Account $creds.Account -Password $creds.Password -Session $session -ProxyUrl $proxyUrl
     } catch {
-        if ($_.Exception.Message -match '” œ‰ªÚ?’ﬂ?√‹¬Î¥ÌŒÛ') {
+        if ($_.Exception.Message -match 'ÈÇÆÁÆ±Êàñ?ËÄÖ?ÂØÜÁ†ÅÈîôËØØ') {
             $store.Remove('account')
             $store.Remove('password')
             $null = Save-JsonStore -Path $storeFile -Store $store -PriorityKeys $priorityKeys
@@ -406,12 +452,12 @@ try {
     }
 
     Write-Host ''
-    $accounts = @(Get-YsyAccounts -BaseUri $server -Session $session)
+    $accounts = @(Get-YsyAccounts -BaseUri $server -Session $session -ProxyUrl $proxyUrl)
     if ($accounts.Count -eq 0) { throw 'No accounts found on /user/accounts.' }
 
     Write-Log "Accounts: found $($accounts.Count) account(s):" 'INFO'
     foreach ($a in $accounts) {
-        $roleTag = if ($a.Email -eq $creds.Account) { '÷˜’Àªß' } else { '◊”’Àªß' }
+        $roleTag = if ($a.Email -eq $creds.Account) { '‰∏ªË¥¶Êà∑' } else { 'Â≠êË¥¶Êà∑' }
         Write-Host ("  - {0,-28} [{1}] [{2}]" -f $a.Email, $roleTag, $a.Type)
     }
 
@@ -434,17 +480,17 @@ try {
             }
         }
 
-        if ($a.Type -eq '∆’Õ®') {
-            Write-Log "Skip '$($a.Email)' (role=$roleName, type=∆’Õ®)" 'SKIP'
+        if ($a.Type -eq 'ÊôÆÈÄö') {
+            Write-Log "Skip '$($a.Email)' (role=$roleName, type=ÊôÆÈÄö)" 'SKIP'
             $results += [PSCustomObject]@{
                 Email = $a.Email; Type = $a.Type; Role = $roleName
-                Status = 'skipped'; Message = '∆’Õ®Ã◊≤Õ≤ª÷¥––«©µΩ'; Gained = ''; Remaining = ''
+                Status = 'skipped'; Message = 'ÊôÆÈÄöÂ•óÈ§ê‰∏çÊâßË°åÁ≠æÂà∞'; Gained = ''; Remaining = ''
             }
             $accountsRecord[$a.Email] = [ordered]@{
                 'role'              = $roleName
                 'type'              = $a.Type
                 'status'            = 'skipped'
-                'message'           = '∆’Õ®Ã◊≤Õ≤ª÷¥––«©µΩ'
+                'message'           = 'ÊôÆÈÄöÂ•óÈ§ê‰∏çÊâßË°åÁ≠æÂà∞'
                 'gained_traffic'    = ''
                 'remaining_traffic' = ''
                 'last_check_in'     = (Get-BeijingNow).ToString('yyyy-MM-dd HH:mm:ss')
@@ -454,11 +500,11 @@ try {
 
         try {
             Write-Log "Switch: $($a.Email) ($roleName, $($a.Type))" 'INFO'
-            $userHtml = Invoke-YsyRedirect -BaseUri $server -Email $a.Email -Session $session
+            $userHtml = Invoke-YsyRedirect -BaseUri $server -Email $a.Email -Session $session -ProxyUrl $proxyUrl
             Start-Sleep -Milliseconds (Get-Random -Minimum 200 -Maximum 500)
 
             $dashboardRemain = Get-UserDashboardTraffic -Html $userHtml
-            $r               = Invoke-YsyCheckin -BaseUri $server -Session $session -FallbackTraffic $dashboardRemain
+            $r               = Invoke-YsyCheckin -BaseUri $server -Session $session -FallbackTraffic $dashboardRemain -ProxyUrl $proxyUrl
 
             $finalGained = if ([string]::IsNullOrWhiteSpace($r.Gained)) { $prevGained } else { $r.Gained }
 
@@ -512,7 +558,7 @@ try {
 
     if ($creds.Account) {
         try {
-            $null = Invoke-YsyRedirect -BaseUri $server -Email $creds.Account -Session $session
+            $null = Invoke-YsyRedirect -BaseUri $server -Email $creds.Account -Session $session -ProxyUrl $proxyUrl
             Write-Log "Switch: restored primary account $($creds.Account)" 'INFO'
         } catch {
             Write-Log "Switch: failed to restore primary account: $($_.Exception.Message)" 'WARN'
@@ -529,7 +575,7 @@ try {
     Write-Host ''
     Write-Host '[ACCOUNTS]'
     foreach ($r in $results) {
-        $roleTitle = if ($r.Role -eq 'primary') { '÷˜’Àªß' } else { '◊”’Àªß' }
+        $roleTitle = if ($r.Role -eq 'primary') { '‰∏ªË¥¶Êà∑' } else { 'Â≠êË¥¶Êà∑' }
         $statusLabel = switch ($r.Status) {
             'success' { 'OK' }
             'already' { 'DONE (already)' }
