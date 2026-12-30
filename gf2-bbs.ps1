@@ -8,6 +8,7 @@
       gf2-password           = dpapi:...
       enable_repair          = true/false (consume 150 points per action)
       enable_life_exchange   = true/false (auto-exchange cycle="life" items)
+      enable_period_exchange = true/false (auto-exchange cycle="period" items)
       exchange_config        = { "<item_name>": <max_count_per_run> }
       bbs_community.token    = dpapi:...
       bbs_community.saved_at = ISO-8601 timestamp
@@ -36,9 +37,10 @@ $aesKey          = "a86a86^oH`$04r6A1"
 $repairScoreCost = 150
 
 # Defaults initialized into gf2-tokens.json when missing
-$defaultEnableRepair       = $true
-$defaultEnableLifeExchange = $true
-$defaultExchangeConfig     = [ordered]@{
+$defaultEnableRepair         = $true
+$defaultEnableLifeExchange   = $true
+$defaultEnablePeriodExchange = $true
+$defaultExchangeConfig       = [ordered]@{
     '情报拼图'   = 2
     '萨狄斯金'   = 1
     '战场报告'   = 1
@@ -64,7 +66,7 @@ $baseHeaders = @{
 
 $tokenStoreFile = Join-Path -Path $scriptDir -ChildPath 'gf2-tokens.json'
 $bbsSlotName    = 'bbs_community'
-$priorityKeys   = @('gf2-account', 'gf2-password', 'enable_repair', 'enable_life_exchange', 'exchange_config', $bbsSlotName)
+$priorityKeys   = @('gf2-account', 'gf2-password', 'enable_repair', 'enable_life_exchange', 'enable_period_exchange', 'exchange_config', $bbsSlotName)
 
 # Runtime state for summary
 $script:commanderInfo        = $null
@@ -174,6 +176,12 @@ function Get-BbsConfig {
         Write-Log "Config: initialized enable_life_exchange=$defaultEnableLifeExchange in $Path" 'INFO'
     }
 
+    if (-not $store.ContainsKey('enable_period_exchange') -or $null -eq $store['enable_period_exchange']) {
+        $store['enable_period_exchange'] = $defaultEnablePeriodExchange
+        $needsSave = $true
+        Write-Log "Config: initialized enable_period_exchange=$defaultEnablePeriodExchange in $Path" 'INFO'
+    }
+
     if (-not $store.ContainsKey('exchange_config') -or -not ($store['exchange_config'] -is [System.Collections.IDictionary])) {
         $store['exchange_config'] = $defaultExchangeConfig
         $needsSave = $true
@@ -184,8 +192,9 @@ function Get-BbsConfig {
         $null = Save-JsonStore -Path $Path -Store $store -PriorityKeys $priorityKeys
     }
 
-    $repairEnabled       = ConvertTo-StrictBool -Value $store['enable_repair'] -Default $defaultEnableRepair
-    $lifeExchangeEnabled = ConvertTo-StrictBool -Value $store['enable_life_exchange'] -Default $defaultEnableLifeExchange
+    $repairEnabled         = ConvertTo-StrictBool -Value $store['enable_repair'] -Default $defaultEnableRepair
+    $lifeExchangeEnabled   = ConvertTo-StrictBool -Value $store['enable_life_exchange'] -Default $defaultEnableLifeExchange
+    $periodExchangeEnabled = ConvertTo-StrictBool -Value $store['enable_period_exchange'] -Default $defaultEnablePeriodExchange
 
     $exCfg = @{}
     if ($store['exchange_config'] -is [System.Collections.IDictionary]) {
@@ -195,9 +204,10 @@ function Get-BbsConfig {
     }
 
     return @{
-        EnableRepair       = $repairEnabled
-        EnableLifeExchange = $lifeExchangeEnabled
-        ExchangeConfig     = $exCfg
+        EnableRepair         = $repairEnabled
+        EnableLifeExchange   = $lifeExchangeEnabled
+        EnablePeriodExchange = $periodExchangeEnabled
+        ExchangeConfig       = $exCfg
     }
 }
 
@@ -578,7 +588,6 @@ function Get-SpecialSignInEntries {
     $entries = @()
     if (-not $RecordData) { return ,$entries }
 
-    # Extensible discovery for special sign-in blocks (currently 'limited' in API)
     $candidateNames = @('limited')
     if ($RecordData -is [System.Collections.IDictionary]) {
         foreach ($k in $RecordData.Keys) {
@@ -1003,7 +1012,8 @@ function Invoke-BbsDailyExchange {
     param(
         [Parameter(Mandatory = $true)][string]$Token,
         [Parameter(Mandatory = $true)][hashtable]$ExchangeConfig,
-        [Parameter(Mandatory = $true)][bool]$EnableLifeExchange
+        [Parameter(Mandatory = $true)][bool]$EnableLifeExchange,
+        [Parameter(Mandatory = $true)][bool]$EnablePeriodExchange
     )
 
     Write-Host ''
@@ -1020,11 +1030,14 @@ function Invoke-BbsDailyExchange {
 
     foreach ($it in $items) {
         $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
-        $isLife = ([string]$it.cycle).ToLowerInvariant() -eq 'life'
-        $wish   = if ($isLife) {
+        $name   = [string]$it.item_name
+        $cycle  = ([string]$it.cycle).ToLowerInvariant()
+        $wish   = if ($ExchangeConfig.ContainsKey($name)) {
+            $ExchangeConfig[$name]
+        } elseif ($cycle -eq 'life') {
             if ($EnableLifeExchange) { 'life' } else { 'life(off)' }
-        } elseif ($ExchangeConfig.ContainsKey([string]$it.item_name)) {
-            $ExchangeConfig[[string]$it.item_name]
+        } elseif ($cycle -eq 'period') {
+            if ($EnablePeriodExchange) { 'period' } else { 'period(off)' }
         } else {
             '-'
         }
@@ -1034,6 +1047,7 @@ function Invoke-BbsDailyExchange {
     }
 
     $thisRun = @()
+
     foreach ($it in $items) {
         $id      = [int]$it.exchange_id
         $name    = [string]$it.item_name
@@ -1042,19 +1056,9 @@ function Invoke-BbsDailyExchange {
         $doneCnt = [int]$it.exchange_count
         $remain  = $maxCnt - $doneCnt
 
-        if ($cycle -eq 'life') {
-            if (-not $EnableLifeExchange) {
-                Write-Log "Exchange: skip life item '$name' (enable_life_exchange=false)" 'SKIP'
-                continue
-            }
-            if ($remain -le 0) {
-                Write-Log "Exchange: skip life item '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
-                continue
-            }
-            $toExchange = $remain
-            Write-Log "Exchange: life item '$name' x$toExchange (rem $remain)" 'INFO'
-        } else {
-            if (-not $ExchangeConfig.ContainsKey($name)) { continue }
+        # Explicit entry in exchange_config takes precedence over cycle switches
+        $toExchange = 0
+        if ($ExchangeConfig.ContainsKey($name)) {
             $targetCount = [int]$ExchangeConfig[$name]
             if ($targetCount -le 0) {
                 Write-Log "Exchange: skip '$name' (disabled)" 'SKIP'
@@ -1065,17 +1069,50 @@ function Invoke-BbsDailyExchange {
                 continue
             }
             $toExchange = [Math]::Min($targetCount, $remain)
-            Write-Log "Exchange: '$name' x$toExchange (wish $targetCount, rem $remain)" 'INFO'
+            $planNote   = "wish $targetCount, rem $remain"
+        } elseif ($cycle -eq 'life') {
+            if (-not $EnableLifeExchange) {
+                Write-Log "Exchange: skip life item '$name' (enable_life_exchange=false)" 'SKIP'
+                continue
+            }
+            if ($remain -le 0) {
+                Write-Log "Exchange: skip life item '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
+                continue
+            }
+            $toExchange = $remain
+            $planNote   = "life, rem $remain"
+        } elseif ($cycle -eq 'period') {
+            if (-not $EnablePeriodExchange) {
+                Write-Log "Exchange: skip period item '$name' (enable_period_exchange=false)" 'SKIP'
+                continue
+            }
+            if ($remain -le 0) {
+                Write-Log "Exchange: skip period item '$name' (quota full $doneCnt/$maxCnt)" 'SKIP'
+                continue
+            }
+            $toExchange = $remain
+            $planNote   = "period, rem $remain"
+        } else {
+            continue
         }
+
+        Write-Log "Exchange: '$name' x$toExchange ($planNote)" 'INFO'
 
         $okTimes = 0
         for ($i = 1; $i -le $toExchange; $i++) {
-            $body   = ([ordered]@{ exchange_id = $id }) | ConvertTo-Json -Compress
-            $respEx = Invoke-BbsApiRequest -Path '/community/item/exchange' -Method 'POST' -Body $body -Token $Token
-            $null   = Assert-Success -Response $respEx -Context "(exchange $name #$i)" -Path '/community/item/exchange'
-            $okTimes++
-            Write-Log "Exchange: '$name' x$($it.item_count) ($i/$toExchange) OK" 'OK'
-            Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
+            try {
+                $body   = ([ordered]@{ exchange_id = $id }) | ConvertTo-Json -Compress
+                $respEx = Invoke-BbsApiRequest -Path '/community/item/exchange' -Method 'POST' -Body $body -Token $Token
+                $null   = Assert-Success -Response $respEx -Context "(exchange $name #$i)" -Path '/community/item/exchange'
+                $okTimes++
+                Write-Log "Exchange: '$name' x$($it.item_count) ($i/$toExchange) OK" 'OK'
+                Start-Sleep -Milliseconds (Get-Random -Minimum 700 -Maximum 1200)
+            } catch [System.UnauthorizedAccessException] {
+                throw
+            } catch {
+                Write-Log "Exchange: '$name' failed ($i/$toExchange): $($_.Exception.Message)" 'WARN'
+                break
+            }
         }
         if ($okTimes -gt 0) {
             $thisRun += "$name x$($it.item_count) (x$okTimes)"
@@ -1089,8 +1126,8 @@ function Invoke-BbsDailyExchange {
         $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
         $script:exchangeListSnapshot = @($jsonList2.data.list)
         foreach ($it in $script:exchangeListSnapshot) {
-            $isLife = ([string]$it.cycle).ToLowerInvariant() -eq 'life'
-            if ($ExchangeConfig.ContainsKey([string]$it.item_name) -or ($isLife -and $EnableLifeExchange)) {
+            $c = ([string]$it.cycle).ToLowerInvariant()
+            if ($ExchangeConfig.ContainsKey([string]$it.item_name) -or ($c -eq 'life' -and $EnableLifeExchange) -or ($c -eq 'period' -and $EnablePeriodExchange)) {
                 $remain = [int]$it.max_exchange_count - [int]$it.exchange_count
                 Write-Host ("  - {0,-8} done={1}/{2} rem={3}" -f $it.item_name, $it.exchange_count, $it.max_exchange_count, $remain)
             }
@@ -1148,7 +1185,7 @@ try {
         }
         Invoke-BbsSignInAndRepair -Token $bbsToken -AllowRepair $bbsConfig.EnableRepair
         Invoke-BbsDailyTasks -Token $bbsToken
-        Invoke-BbsDailyExchange -Token $bbsToken -ExchangeConfig $exchangeConfig -EnableLifeExchange $bbsConfig.EnableLifeExchange
+        Invoke-BbsDailyExchange -Token $bbsToken -ExchangeConfig $exchangeConfig -EnableLifeExchange $bbsConfig.EnableLifeExchange -EnablePeriodExchange $bbsConfig.EnablePeriodExchange
     }
 
     $script:todayScore = Get-BbsTodayScoreSummary -Token $bbsToken -Today $today
@@ -1164,7 +1201,8 @@ try {
         Write-Host ("  - Exchange : " + ($script:exchangeThisRun -join ', '))
     } elseif ($script:exchangeListSnapshot.Count -gt 0) {
         $quotaDesc = ($script:exchangeListSnapshot | Where-Object {
-            $exchangeConfig.ContainsKey([string]$_.item_name) -or (([string]$_.cycle).ToLowerInvariant() -eq 'life' -and $bbsConfig.EnableLifeExchange)
+            $c = ([string]$_.cycle).ToLowerInvariant()
+            $exchangeConfig.ContainsKey([string]$_.item_name) -or ($c -eq 'life' -and $bbsConfig.EnableLifeExchange) -or ($c -eq 'period' -and $bbsConfig.EnablePeriodExchange)
         } | ForEach-Object {
             "$($_.item_name) $($_.exchange_count)/$($_.max_exchange_count)"
         }) -join ', '
