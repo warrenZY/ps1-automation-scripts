@@ -11,10 +11,10 @@
 | **`run-script.ps1`** | 总启动器。默认扫描自身所在目录（外置时可用 `-TargetDirs` 指定），按序运行顶层 `*.ps1`（自动跳过自身、`Common.ps1` 与 `_*`）；日志存至 `logs\`，默认保留最新 **10** 份（`$MaxLogFiles = 10`）。 |
 | **`_check-update.ps1`** | 独立更新工具。基于 GitHub API 比对本地已存在的 `*.ps1`（含自身）与 `README.md`（自动兼容 BOM/CRLF 并修正文件名大小写）；支持 `-CheckOnly` / `-Apply`，更新前自动备份至 `backup\`，不触碰 JSON 与日志。 |
 | **`shared\Common.ps1`** | 公共库。封装 DPAPI 本地加解密、原子化 JSON 读写、统一日志与截断 JSON 输出、PS 5.1 UTF-8 及 HTTP 异常体解析。 |
-| **`gf2-bbs.ps1`** | 少前2社区：登录与 Token 恢复、签到（`sign_in_record` / `common_sign_in`）、自动补签（`sign_in_repair`）、浏览/点赞（自动取消）/分享、按 JSON 心愿单兑换、今日积分统计。 |
+| **`gf2-bbs.ps1`** | 少前2社区：登录与 Token 恢复、常规及限时活动签到（`sign_in_record` / `common_sign_in`）、自动补签（`sign_in_repair`）、浏览/点赞（自动取消）/分享、按心愿单及 `life`/`period` 开关自动兑换、今日积分统计。 |
 | **`skyland.ps1`** | 森空岛：数美设备指纹、四步登录、多板区登岛检票、终末地游戏签到及每日浏览/点赞/分享任务。 |
 | **`tieba.ps1`** | 百度贴吧：优先一键签到（`msign`），限流后降级逐吧签到，自动跳过已签（`160002`）与异常目录吧（`340006`）。 |
-| **`yisuyun.ps1`** | 一速云：节点探测与可用缓存、主/子账户发现及切号签到（跳过 `普通` 套餐）、流量统计同步。 |
+| **`yisuyun.ps1`** | 一速云：节点探测与可用缓存（支持独立 HTTP 代理）、主/子账户发现及切号签到（跳过 `普通` 套餐）、流量统计同步。 |
 
 ---
 
@@ -49,6 +49,8 @@
   "gf2-account": "13800138000",
   "gf2-password": "dpapi:<自动加密后的密文>",
   "enable_repair": true,
+  "enable_life_exchange": true,
+  "enable_period_exchange": true,
   "exchange_config": {
     "情报拼图": 2,
     "萨狄斯金": 1,
@@ -65,7 +67,9 @@
 * `gf2-account`：登录手机号（**必填**）。
 * `gf2-password`：登录密码（**必填，可填明文**）。
 * `enable_repair`：是否开启自动补签（**可选修改**，`true` / `false`，缺失时自动初始化为 `true`；需当日签到完成后才执行，每次补签消耗 150 积分）。
-* `exchange_config`：道具兑换心愿单（**可选修改**，值为单次运行最大兑换次数，设为 `0` 即跳过；缺失时自动写入以上默认列表）。
+* `enable_life_exchange`：是否自动兑换 `cycle="life"` 的一次性物品，如头像框（**可选修改**，缺失时自动初始化为 `true`）。
+* `enable_period_exchange`：是否自动兑换 `cycle="period"` 的周期/活动限定物品，如 `泛用链式键`（**可选修改**，缺失时自动初始化为 `true`）。
+* `exchange_config`：道具兑换心愿单（**可选修改**，值为单次运行最大兑换次数，设为 `0` 即跳过；缺失时自动写入以上默认列表。**优先级高于 `life`/`period` 总开关**，可用于单独屏蔽或指定某项周期/永久物品）。
 * `bbs_community`：缓存的社区登录 JWT 与保存时间（**自动生成**，无需手填）。
 
 ---
@@ -108,6 +112,7 @@
 {
   "server": "https://www.yisuyun.sbs",
   "cached_server": "https://www.yisuyun.sbs",
+  "proxy": "",
   "account": "user@example.com",
   "password": "dpapi:<自动加密后的密文>",
   "accounts": {
@@ -125,6 +130,7 @@
 ```
 * `server`：手动指定的可用域名（**可选填**，不填或不可达时会自动探测内置节点）。
 * `cached_server`：自动探测出的最近可用节点（**自动生成**）。
+* `proxy`：可选 HTTP 代理地址（**可选修改**，缺失时自动初始化为 `""` 跟随系统代理；直连受限时可填如 `"http://127.0.0.1:7891"`，PS 5.1 仅支持 `http://`，不支持 `socks5://`）。
 * `account` / `password`：主账户登录邮箱与密码（**必填，密码可填明文**）。
 * `accounts`：各主/子账户最近一次签到状态与流量同步结果（**自动生成**）。
 
