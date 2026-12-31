@@ -541,10 +541,11 @@ function Get-CalendarDayNumber {
 function Get-UnsignedDaySet {
     param($Days)
     $set = @()
+    if ($null -eq $Days) { return $set }
     foreach ($d in @($Days)) {
-        if (-not [bool]$d.is_signed) { $set += [int]$d.day }
+        if ($null -ne $d -and -not [bool]$d.is_signed) { $set += [int]$d.day }
     }
-    return ,$set
+    return $set
 }
 
 function Find-NewlySignedDayEntry {
@@ -553,8 +554,9 @@ function Find-NewlySignedDayEntry {
         [int[]]$UnsignedBeforeDays,
         [switch]$PreferRepair
     )
+    if ($null -eq $AfterDays) { return $null }
     $candidates = @($AfterDays) | Where-Object {
-        [bool]$_.is_signed -and ($UnsignedBeforeDays -contains [int]$_.day)
+        $null -ne $_ -and [bool]$_.is_signed -and ($UnsignedBeforeDays -contains [int]$_.day)
     }
     if ($PreferRepair) {
         $rep = $candidates | Where-Object { [bool]$_.is_repair } | Select-Object -First 1
@@ -586,7 +588,7 @@ function Test-SpecialSignInActive {
 function Get-SpecialSignInEntries {
     param($RecordData)
     $entries = @()
-    if (-not $RecordData) { return ,$entries }
+    if (-not $RecordData) { return $entries }
 
     $candidateNames = @('limited')
     if ($RecordData -is [System.Collections.IDictionary]) {
@@ -615,7 +617,7 @@ function Get-SpecialSignInEntries {
             $entries += @{ Key = $name; Block = $block }
         }
     }
-    return ,$entries
+    return $entries
 }
 
 function Format-SpecialSignInReport {
@@ -1021,7 +1023,7 @@ function Invoke-BbsDailyExchange {
     $respList = Invoke-BbsApiRequest -Path '/community/item/exchange_list' -Method 'GET' -Token $Token
     $jsonList = Assert-Success -Response $respList -Context '(exchange list)' -Path '/community/item/exchange_list'
 
-    $items = @($jsonList.data.list)
+    $items = if ($jsonList.data -and $jsonList.data.list) { @($jsonList.data.list) } else { @() }
     $script:exchangeListSnapshot = $items
     if ($items.Count -eq 0) {
         Write-Log 'Exchange: no items available' 'INFO'
@@ -1124,7 +1126,7 @@ function Invoke-BbsDailyExchange {
         Write-Log 'Exchange: refreshing list...' 'INFO'
         $respList2 = Invoke-BbsApiRequest -Path '/community/item/exchange_list' -Method 'GET' -Token $Token
         $jsonList2 = Assert-Success -Response $respList2 -Context '(exchange list refresh)' -Path '/community/item/exchange_list'
-        $script:exchangeListSnapshot = @($jsonList2.data.list)
+        $script:exchangeListSnapshot = if ($jsonList2.data -and $jsonList2.data.list) { @($jsonList2.data.list) } else { @() }
         foreach ($it in $script:exchangeListSnapshot) {
             $c = ([string]$it.cycle).ToLowerInvariant()
             if ($ExchangeConfig.ContainsKey([string]$it.item_name) -or ($c -eq 'life' -and $EnableLifeExchange) -or ($c -eq 'period' -and $EnablePeriodExchange)) {
